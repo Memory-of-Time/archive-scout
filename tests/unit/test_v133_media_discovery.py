@@ -111,6 +111,9 @@ class MediaDiscoveryTests(unittest.TestCase):
                             query["showResumeKey"] == "true" for query in requests))
 
     def test_stop_retains_urls_and_resumes_only_the_unfinished_year_and_cursor(self):
+        alias = self.root / "alias"
+        alias.mkdir()
+        output = alias / ".." / self.output.name
         stop = threading.Event()
         calls = []
 
@@ -123,8 +126,8 @@ class MediaDiscoveryTests(unittest.TestCase):
 
         with patch("archive_scout.cdx.media_discovery._request_media_resume", interrupted):
             with self.assertRaises(Stopped):
-                run_media_discovery(self.domains, self.output, "videos", "2001", "2003", stop_event=stop)
-        existing, = self.output.glob("*/indexed_urls.txt")
+                run_media_discovery(self.domains, output, "videos", "2001", "2003", stop_event=stop)
+        existing, = output.glob("*/indexed_urls.txt")
         self.assertEqual(len(existing.read_text().splitlines()), 2)
 
         def recovered(_cfg, _client, _domain, window, _extensions, **_kwargs):
@@ -132,8 +135,8 @@ class MediaDiscoveryTests(unittest.TestCase):
             return [row(window.start, "last.wmv", "text/plain")], True, None
 
         with patch("archive_scout.cdx.media_discovery._request_media_resume", recovered):
-            paths, counts = run_media_discovery(self.domains, self.output, "videos", "2001", "2003")
-        self.assertEqual(paths["urls"], existing)
+            paths, counts = run_media_discovery(self.domains, output, "videos", "2001", "2003")
+        self.assertTrue(paths["urls"].samefile(existing))
         self.assertEqual(counts["matches"], 3)
         self.assertEqual(calls, [("20010101000000", None), ("20020101000000", None),
                                  ("20020101000000", "pending"), ("20030101000000", None)])

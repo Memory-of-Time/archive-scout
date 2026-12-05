@@ -9,9 +9,11 @@ import threading
 import unittest
 from contextlib import closing
 from dataclasses import replace
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
+from uuid import UUID
 
 import httpx
 
@@ -99,7 +101,14 @@ class ErrorRunTests(unittest.TestCase):
         unrelated.mkdir(parents=True)
         (unrelated / 'notes.txt').write_text('fixture')
         paths = []
-        with patch.object(ErrorRun, 'KEEP_RUNS', 2):
+        # A coarse clock can give consecutive runs the same time while their UUIDs sort out of order.
+        suffixes = [UUID(hex=digit * 32) for digit in ('f', '0', 'a')]
+        with (
+            patch.object(ErrorRun, 'KEEP_RUNS', 2),
+            patch('archive_scout.error_runs.datetime', wraps=datetime) as clock,
+            patch('archive_scout.error_runs.uuid4', side_effect=suffixes),
+        ):
+            clock.now.return_value = datetime(2026, 1, 1, tzinfo=timezone.utc)
             for number in range(3):
                 with ErrorRun(self.config, 'resume', 'download_only') as run:
                     run.record('failures', 'fixture', {'number': number})

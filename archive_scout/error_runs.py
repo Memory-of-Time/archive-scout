@@ -13,7 +13,7 @@ import time
 import urllib.request
 from collections import Counter, OrderedDict, deque
 from contextvars import ContextVar
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
@@ -24,7 +24,9 @@ from .utils import atomic_write_text, utc_now
 
 
 active_error_run = ContextVar('archive_scout_error_run', default=None)
-_RUN_NAME = re.compile(r'run-\d{8}T\d{12}-[0-9a-f]{12}')
+_RUN_FORMAT = 'archive-scout-error-run-1'
+_RUN_STAMP_FORMAT = '%Y%m%dT%H%M%S%f'
+_RUN_NAME = re.compile(r'run-(\d{8}T\d{12})-[0-9a-f]{12}')
 _URL = re.compile(r'https?://[^\s<>"\x27]+', re.I)
 _REPLAY = re.compile(r'^/web/(\d{14})([a-z_]{0,8})/(https?://.+)$', re.I)
 _CREDENTIAL = re.compile(
@@ -44,6 +46,24 @@ _SAFE_SETTING_FIELDS = (
     'rate_limit_max_wait', 'cdx_match_type', 'text_collapse_scope',
     'download_external_redirects', 'skip_slow_index_targets', 'index_target_minutes',
 )
+
+
+def _next_run_name(latest: Path) -> str:
+    stamp = datetime.now(timezone.utc)
+    try:
+        if not latest.is_symlink() and latest.is_file():
+            with latest.open('rb') as handle:
+                previous = json.loads(handle.read(65536))
+            name = previous['diagnostic_run_id']
+            if previous['format'] == _RUN_FORMAT and previous['directory'] == name:
+                match = _RUN_NAME.fullmatch(name)
+                if match:
+                    prior = datetime.strptime(match[1], _RUN_STAMP_FORMAT).replace(tzinfo=timezone.utc)
+                    # Diagnostic history sorts by name, even when consecutive runs share a clock tick.
+                    stamp = max(stamp, prior + timedelta(microseconds=1))
+    except (OSError, ValueError, TypeError, KeyError, OverflowError):
+        pass
+    return f'run-{stamp:{_RUN_STAMP_FORMAT}}-{uuid4().hex[:12]}'
 
 
 def safe_url(value, *, replay=True):
@@ -151,20 +171,21 @@ class ErrorRun:
         from .downloads.watchdog import OwnerWatchdog
 
         parent = self.root / 'errors'
-        name = f'run-{datetime.now(timezone.utc):%Y%m%dT%H%M%S%f}-{uuid4().hex[:12]}'
         self.build = build_fingerprint()
-        self.run_info = {'format': 'archive-scout-error-run-1', 'diagnostic_run_id': name,
-                         'build_id': self.build, 'started_at': utc_now(), 'app_version': VERSION,
-                         'schema_version': SCHEMA_VERSION,
-                         'requested_mode': self.requested_mode, 'effective_mode': self.mode}
         try:
             if parent.is_symlink():
                 return self
+            latest = parent / 'latest-run.json'
+            name = _next_run_name(latest)
+            self.run_info = {'format': _RUN_FORMAT, 'diagnostic_run_id': name,
+                             'build_id': self.build, 'started_at': utc_now(), 'app_version': VERSION,
+                             'schema_version': SCHEMA_VERSION,
+                             'requested_mode': self.requested_mode, 'effective_mode': self.mode}
             directory = parent / name
             directory.mkdir(parents=True)
             self.directory = directory
             self._write('run.json', {**self.run_info, **self._settings()})
-            atomic_write_text(parent / 'latest-run.json', json.dumps({**self.run_info, 'directory': name}, indent=2) + '\n')
+            atomic_write_text(latest, json.dumps({**self.run_info, 'directory': name}, indent=2) + '\n')
         except (OSError, ValueError):
             self.directory = None
             return self
