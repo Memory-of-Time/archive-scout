@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.3.3
+
+- Replace the Fast URL discovery dialog with image or video URL indexing for domain lists. Follow continuation keys in every selected year and export one distinct original URL per line.
+- Keep exact media-index continuation and retry checkpoints. The existing CLI regex option can reopen legacy discovery runs.
+- Skip keyword and redirect-scope preparation when text replay is configured to reject all redirects.
+
 ## v1.3.2
 
 - Restore text replay concurrency after two responses following a connection outage across the available backends. During recovery Scout admits one request at a time using the configured pacing and records the recovery state in the project diagnostics.

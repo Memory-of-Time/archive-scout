@@ -187,12 +187,15 @@ def build_parser() -> argparse.ArgumentParser:
     _add_project(run)
     run.add_argument("--mode", choices=sorted(SUPPORTED_MODES), default="all")
 
-    discover = sub.add_parser("discover-urls", help="Search the first filtered CDX page per domain")
+    from .cdx.media_formats import MEDIA_KINDS
+    discover = sub.add_parser("discover-urls", help="Index media URLs from a domain list")
     discover.add_argument("domains", type=Path, help="UTF-8 text file with one domain per line")
     discover.add_argument("--output-dir", type=Path, required=True)
-    discover.add_argument("--url-filter", required=True, help="Java regex on the original URL")
-    discover.add_argument("--from", dest="from_date", default="2001")
-    discover.add_argument("--to", dest="to_date", default="2003")
+    selection = discover.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--media", choices=MEDIA_KINDS, help="Index every year for *.example.com/* entries")
+    selection.add_argument("--url-filter", help="Legacy one-page search using a Java URL regex")
+    discover.add_argument("--from", dest="from_date")
+    discover.add_argument("--to", dest="to_date")
     discover.add_argument("--requests-per-second", type=float, default=1.0)
     discover.add_argument("--format", choices=FORMATS, default="text")
 
@@ -271,10 +274,18 @@ def _run_command(args: argparse.Namespace) -> int:
         # intentionally silent there; bots wanting streaming progress use jsonl.
 
     try:
-        if discovery:
+        if discovery and args.media:
+            from .cdx.media_discovery import run_media_discovery
+            paths, counts = run_media_discovery(
+                args.domains, args.output_dir, args.media, args.from_date or "1996", args.to_date,
+                requests_per_second=args.requests_per_second, stop_event=stop_event, callback=progress,
+            )
+            outcome = "complete" if counts["complete_scope"] else "incomplete"
+            mode = "discover-urls"
+        elif discovery:
             from .cdx.discovery import run_fast_discovery
             paths, counts = run_fast_discovery(
-                args.domains, args.output_dir, args.url_filter, args.from_date, args.to_date,
+                args.domains, args.output_dir, args.url_filter, args.from_date or "2001", args.to_date or "2003",
                 requests_per_second=args.requests_per_second, stop_event=stop_event, callback=progress,
             )
             outcome = "complete"
@@ -287,11 +298,18 @@ def _run_command(args: argparse.Namespace) -> int:
                   "paths": {key: str(value) for key, value in paths.items()}}
         if discovery:
             result["coverage"] = counts
-            result["message"] = (f"Discovery pass finished with {counts['matches']:,} matching URLs, "
-                                 f"{counts.get('deferred', 0):,} deferred domains and "
-                                 f"{counts.get('limited', 0):,} domains at the page limit.")
-        if getattr(paths, 'message', '') or outcome != "complete":
-            result["message"] = getattr(paths, "message", "Unfinished work retained")
+            if args.media:
+                result["message"] = f"{counts['matches']:,} distinct {args.media} URLs indexed."
+                if outcome == "incomplete":
+                    result["message"] += " Unfinished domains and years were saved."
+            else:
+                result["message"] = (f"Discovery pass finished with {counts['matches']:,} matching URLs, "
+                                     f"{counts.get('deferred', 0):,} deferred domains and "
+                                     f"{counts.get('limited', 0):,} domains at the page limit.")
+        if getattr(paths, "message", ""):
+            result["message"] = paths.message
+        elif outcome != "complete":
+            result.setdefault("message", "Unfinished work retained")
         if args.format == "jsonl":
             _print_json({"type": outcome, "data": result})
         elif args.format == "json":

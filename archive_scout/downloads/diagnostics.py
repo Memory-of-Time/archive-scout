@@ -29,9 +29,10 @@ def build_fingerprint():
     digest = hashlib.sha256()
     found = False
     for name in ('downloads/downloader.py', 'downloads/diagnostics.py', 'downloads/watchdog.py', 'downloads/schedule.py',
-                 'downloads/validation.py', 'downloads/outcomes.py', 'network/transports.py', 'network/replay_turn.py',
+                 'downloads/validation.py', 'downloads/outcomes.py', 'downloads/redirects.py',
+                 'network/transports.py', 'network/replay_turn.py',
                  'cdx/client.py', 'database/dashboard.py', 'database/schema.py', 'ui/dashboard.py',
-                 'cdx/indexer.py', 'cdx/status.py',
+                 'cdx/indexer.py', 'cdx/status.py', 'cdx/media_discovery.py', 'cdx/media_formats.py',
                  'media/indexer.py', 'media/downloader.py', 'media/recovery.py', 'media/embedded_pages.py', 'scanning/pending.py', 'scanning/capacity.py', 'domains.py', 'scanning/scoring.py', 'operations.py', 'retry_budget.py',
                  'error_runs.py'):
         path = root / name

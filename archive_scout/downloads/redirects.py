@@ -7,6 +7,10 @@ from ..config import ProjectConfig
 from ..network.transports import RedirectPolicyError
 
 
+def _skip_replay_redirect(source_url: str, destination_url: str) -> None:
+    raise RedirectPolicyError(source_url, destination_url, "redirect_skipped")
+
+
 def replay_original_url(url: str) -> str | None:
     """Return the embedded original URL from a Wayback replay URL."""
     try:
@@ -54,13 +58,14 @@ def make_replay_redirect_validator(config: ProjectConfig, source_original: str, 
     web.archive.org replay host. Live destinations are never silently attached
     to historical evidence in a saved historical capture.
     """
+    if skip_redirects:
+        return _skip_replay_redirect
+
     normalized = config.normalized()
     scopes = _target_host_scope(normalized)
     source_host = (urllib.parse.urlsplit(source_original).hostname or "").casefold().rstrip(".")
 
     def validate(source_url: str, destination_url: str) -> None:
-        if skip_redirects:
-            raise RedirectPolicyError(source_url, destination_url, "redirect_skipped")
         if urllib.parse.urlsplit(destination_url).scheme.casefold() not in {"http", "https"}:
             raise RedirectPolicyError(source_url, destination_url, "live_redirect_blocked")
         embedded = replay_original_url(destination_url)

@@ -20,6 +20,17 @@ from archive_scout.network.transports import (
 
 
 class RedirectRestorationTests(unittest.TestCase):
+    def test_skip_redirect_policy_does_not_normalize_project_settings(self):
+        config = ProjectConfig(Path('.'), ['selected.org/*'], ['needle'],
+                               download_external_redirects=True)
+        source = 'https://web.archive.org/web/20010101000000id_/http://source.org/a'
+        destination = 'https://web.archive.org/web/20010102000000id_/http://source.org/b'
+        with patch.object(ProjectConfig, 'normalized', side_effect=AssertionError('unused project settings')):
+            validate = make_replay_redirect_validator(config, 'http://source.org/a', skip_redirects=True)
+            with self.assertRaises(RedirectPolicyError) as caught:
+                validate(source, destination)
+        self.assertEqual(caught.exception.category, 'redirect_skipped')
+
     def test_policy_source_selected_domain_external_option_and_live_web(self):
         config = ProjectConfig(Path('.'), ['selected.org/*'], [], cdx_match_type='domain')
         source = 'https://web.archive.org/web/20010101000000id_/http://source.org/a'

@@ -573,11 +573,13 @@ def _request_media_resume(
     target: str,
     current: PendingWindow,
     extensions: list[str],
-    *, exact: bool = False,
+    *,
+    exact: bool = False,
+    response_budget: Callable[[int], int] | None = None,
 ) -> tuple[list[CDXRow], bool, str | None]:
     # Cursor advancement must be atomic with inserted media inventory rows.
     page_size = current.page_size or config.page_size
-    response_budget = embedded_response_budget if exact else cdx_response_budget
+    response_budget = response_budget or (embedded_response_budget if exact else cdx_response_budget)
     result = request_cdx_rows(
         client,
         cdx_endpoints(config),

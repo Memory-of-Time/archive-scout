@@ -91,7 +91,7 @@ def run(count):
 
             reset_shared_traffic_state_for_tests()
             with patch('archive_scout.downloads.downloader.replay_url',
-                       side_effect=lambda stamp, url: f'http://127.0.0.1:{server.server_port}/'+url.rsplit('/',1)[1]):
+                       side_effect=lambda stamp, url, modifier='id_': f'http://127.0.0.1:{server.server_port}/'+url.rsplit('/',1)[1]):
                 download_archive(cfg, db, 0, threading.Event(), progress, acquire_only=True)
             elapsed = time.monotonic()-started
             rows = db.execute("SELECT id,state FROM captures").fetchall()

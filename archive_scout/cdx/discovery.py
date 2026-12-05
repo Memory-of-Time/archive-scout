@@ -26,12 +26,14 @@ PAGE_SIZE = 100
 IMPORT_BATCH = 4096
 WORKERS = 8
 HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
-SCHEMA = """
+INPUT_SCHEMA = """
 CREATE TABLE IF NOT EXISTS input (
     id INTEGER PRIMARY KEY CHECK(id=1), offset INTEGER NOT NULL, eof INTEGER NOT NULL,
     rejected INTEGER NOT NULL
 );
 INSERT OR IGNORE INTO input VALUES (1, 0, 0, 0);
+"""
+SCHEMA = INPUT_SCHEMA + """
 CREATE TABLE IF NOT EXISTS domains (
     id INTEGER PRIMARY KEY, domain TEXT NOT NULL UNIQUE,
     state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
@@ -53,7 +55,7 @@ def _domain(line: bytes) -> str:
     return ""
 
 
-def _import_chunk(db, source, expected, stop):
+def _import_chunk(db, source, expected, stop, *, parse_domain=_domain, strict=False):
     offset, eof, _ = db.execute("SELECT offset,eof,rejected FROM input WHERE id=1").fetchone()
     if eof:
         return False
@@ -70,6 +72,8 @@ def _import_chunk(db, source, expected, stop):
             eof = 1
             break
         if len(line) > 4096:
+            if strict:
+                raise ValueError(f"Domain list entry at byte {source.tell()-len(line)+1:,} is too long.")
             while line and not line.endswith(b"\n"):
                 if stop.is_set():
                     raise Stopped
@@ -79,12 +83,17 @@ def _import_chunk(db, source, expected, stop):
         if not line.strip() or line.lstrip().startswith(b"#"):
             continue
         try:
-            host = _domain(line)
+            host = parse_domain(line)
         except UnicodeError:
             host = ""
         if host:
             hosts.append((host,))
         else:
+            if strict:
+                raise ValueError(
+                    f"Invalid domain list entry at byte {source.tell()-len(line)+1:,}. "
+                    "Use one *.example.com/* pattern per line."
+                )
             rejected += 1
     if _stamp(os.fstat(source.fileno())) != expected:
         raise ValueError("The domain list changed during discovery. Start a new run with the updated file.")

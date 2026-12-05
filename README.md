@@ -1,4 +1,4 @@
-# Archive Scout v1.3.2
+# Archive Scout v1.3.3
 
 **Archive Scout** is an independent, cross-platform desktop and command-line tool for researching and preserving public Wayback Machine captures. It indexes archived URLs, acquires and validates saved bodies, scans selected keyword sets, supports media discovery, and produces reports.
 
@@ -44,9 +44,19 @@ An eight-requests-per-second admission target is **not** a guarantee of eight sa
 
 Automatic Research Intelligence indexing is optional and off by default, including in the example project. Its checkbox is in **Research intelligence**; **Build / refresh index** remains available for a manual build. Existing projects retain an explicitly saved choice. See the [pipeline audit](docs/V127_PIPELINE_AUDIT.md) for embedded-media improvements, CDX failure handling, measurements and remaining limits.
 
-## Fast URL discovery
+## Index media URLs from a domain list
 
-Choose **Fast URL discovery from a domain list** in Operation, select a UTF-8 file with one domain per line, and enter a CDX URL regex. Capture dates default to 2001 through 2003. Scout saves live matches under `reports/fast-url-discovery` in the selected output folder. Restart with the same file, dates, and regex to continue the saved run. See the [v1.3.1 patch notes](docs/V131_DISCOVERY_AND_RESUME.md) for CLI usage and coverage limits.
+Select **Index media URLs from a domain list** and press **Start**. Select a UTF-8 `.txt` file with one `*.example.com/*` entry per line, choose **Images** or **Videos**, and set your date range. The default is 1996 through the current year. Each entry covers the named domain and its subdomains.
+
+Scout follows CDX continuation keys in every calendar year in the range. It writes each distinct original URL on its own line in `indexed_urls.txt` under `reports/domain-media-index`. The operation requests capture metadata only. Use the same file contents, media type, and dates to resume. The companion `unfinished_domains.tsv` lists the next year and reason for each unfinished domain. Completion applies to the selected public CDX scope. Files Wayback never captured or exposed are outside that scope.
+
+```bash
+archive-scout discover-urls domains.txt --media videos --from 1996 --to 2026 --output-dir reports/domain-media-index
+```
+
+Media matching combines CDX MIME types with modern and historical filename extensions, including camera RAW, vector images, legacy video containers, and extensionless URLs labeled as media. Metadata-only matches are candidates. The format list draws on [IANA](https://www.iana.org/assignments/media-types), [MDN image formats](https://developer.mozilla.org/en-US/docs/Web/Media/Guides/Formats/Image_types), [MDN media containers](https://developer.mozilla.org/en-US/docs/Web/Media/Guides/Formats/Containers), [ImageMagick formats](https://imagemagick.org/formats/), [FFmpeg formats](https://ffmpeg.org/general.html#File-Formats), and the [Library of Congress Recommended Formats Statement](https://www.loc.gov/preservation/resources/rfs/format-pref-summary.html).
+
+The legacy CLI `--url-filter` option still opens the original one-page search and its existing checkpoints. [Legacy discovery notes](docs/V131_DISCOVERY_AND_RESUME.md)
 
 ## v1.3.0 large-project reliability
 

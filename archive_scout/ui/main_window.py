@@ -58,6 +58,7 @@ from .dashboard import format_capture_accounting, read_dashboard_counts, format_
 from .dashboard_refresh import DashboardRefreshController
 from .eta import OperationEtaTracker
 from .event_queue import CoalescingEventQueue
+from .media_discovery_dialog import MediaDiscoveryDialog
 from .theme import REVIEW_COLORS, apply_text_theme, apply_theme, review_colors_for, enable_windows_dpi_awareness
 from .widgets import ToolTip, ScrollablePage, WheelRouter, ScrollableTree
 
@@ -66,7 +67,7 @@ MODE_HELP = {
     "all": "Queries CDX, downloads pending text captures, scans only the keyword set marked Use in next scan, and writes reports.",
     "external_media_after_scan": "Indexes the site, downloads and scans all selected text pages, then indexes only external media URLs found in those saved pages and downloads them after discovery finishes.",
     "index": "Queries CDX and stores capture metadata without downloading pages.",
-    "discover_urls": "Searches Wayback URL metadata from a domain list. Results appear as they arrive. Limited and deferred domains are listed separately.",
+    "discover_urls": "Indexes image or video URLs for each year in a domain list. The report contains one original URL per line.",
     "download_only": "Indexes and saves text captures without scanning, keyword requirements or scan reports; optionally downloads supplemental media.",
     "retry_download_errors": "Retries unresolved text acquisition failures without creating scan jobs or scanning.",
     "download": "Downloads pending text captures and scans them with the keyword set marked Use in next scan.",
@@ -2003,45 +2004,30 @@ class ArchiveScoutApp(tk.Tk):
         self.worker_thread.start()
 
     def discovery_options(self):
-        previous = getattr(self, "_discovery_options", None)
-        source = filedialog.askopenfilename(parent=self, title="Select the domain list", filetypes=[("Text files", "*.txt"), ("All files", "*")])
-        if not source:
-            return None
-        pattern = simpledialog.askstring("Fast URL discovery", "Regex for the original URL",
-                                         initialvalue=previous[2] if previous else "", parent=self)
-        if pattern is None:
-            return None
-        dates = simpledialog.askstring("Capture dates", "Capture dates, separated by a comma",
-                                       initialvalue=",".join(previous[3:5]) if previous else "2001,2003", parent=self)
-        if dates is None:
-            return None
-        start, separator, end = dates.partition(",")
-        if not separator:
-            raise ValueError("Enter a start and end capture date separated by a comma.")
         output = self.output_var.get().strip()
         if not output:
-            raise ValueError("Select an output folder for discovery.")
-        rate = simpledialog.askfloat("Fast URL discovery", "Maximum Wayback CDX requests per second (up to 8)",
-                                     initialvalue=previous[5] if previous else 1.0,
-                                     minvalue=0.0, maxvalue=8.0, parent=self)
-        if rate is None:
+            raise ValueError("Select an output folder for the media URL index.")
+        selection = MediaDiscoveryDialog(self, getattr(self, "_discovery_options", None)).result
+        if selection is None:
             return None
-        if not 0.0 < rate <= 8.0:
-            raise ValueError("Enter a request rate above zero and at most 8.")
-        result = (Path(source), Path(output).expanduser(), pattern, start, end, rate)
-        self._discovery_options = result
-        return result
+        self._discovery_options = selection
+        source, media_kind, start, end = selection
+        return source, Path(output).expanduser(), media_kind, start, end
 
-    def run_discovery_worker(self, source, root, pattern, start, end, rate):
-        from ..cdx.discovery import run_fast_discovery
+    def run_discovery_worker(self, source, root, media_kind, start, end):
+        from ..cdx.media_discovery import run_media_discovery
         from ..operations import OperationPaths
         try:
-            paths, counts = run_fast_discovery(source, root / "reports" / "fast-url-discovery", pattern,
-                start, end, requests_per_second=rate, stop_event=self.stop_event, callback=self.on_engine_event)
-            message = (f"Discovery pass finished with {counts['matches']:,} matching URLs, "
-                       f"{counts.get('deferred', 0):,} deferred domains and "
-                       f"{counts.get('limited', 0):,} domains at the page limit.\n\n{paths['urls']}")
-            self.events.put(("complete", OperationPaths(paths, message=message)))
+            paths, counts = run_media_discovery(source, root / "reports" / "domain-media-index", media_kind,
+                start, end, stop_event=self.stop_event, callback=self.on_engine_event)
+            message = f"{counts['matches']:,} distinct {media_kind} URLs indexed.\n\n{paths['urls']}"
+            if counts["complete_scope"]:
+                self.events.put(("complete", OperationPaths(paths, message=message)))
+            else:
+                self.events.put(("incomplete_result", {
+                    "message": message + f"\n\nUnfinished domains and years: {paths['deferred']}",
+                    "paths": dict(paths),
+                }))
         except Stopped:
             self.events.put(("stopped", None))
         except ConnectivityPaused as exc:
@@ -3161,8 +3147,11 @@ class ArchiveScoutApp(tk.Tk):
             config = load_project_config(path)
             self.apply_config(config)
             payload = json.loads(path.read_text(encoding="utf-8"))
-            if payload.get("mode") in MODE_LABELS:
-                self.mode_var.set(payload["mode"])
+            saved_mode = payload.get("mode")
+            if saved_mode == "Fast URL discovery from a domain list":
+                saved_mode = "Index media URLs from a domain list"
+            if saved_mode in MODE_LABELS:
+                self.mode_var.set(saved_mode)
             appearance = payload.get("appearance") or {}
             if appearance.get("theme") in {"System", "Light", "Dark"}:
                 self.theme_var.set(appearance["theme"])

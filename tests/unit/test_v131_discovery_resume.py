@@ -101,7 +101,7 @@ class DiscoveryTests(unittest.TestCase):
             self.assertEqual(json.loads(stdout.getvalue())["coverage"]["matches"], 3)
             self.assertEqual(run.call_args.args[3:5], ("2001", "2003"))
 
-    def test_gui_passes_selected_request_rate_without_requiring_project_keywords(self):
+    def test_gui_routes_the_replacement_operation_without_project_keywords(self):
         from archive_scout.ui import main_window
 
         ArchiveScoutApp = main_window.ArchiveScoutApp
@@ -111,24 +111,23 @@ class DiscoveryTests(unittest.TestCase):
         app.output_var.get.return_value = str(self.output)
         app.discovery_options.side_effect = lambda: ArchiveScoutApp.discovery_options(app)
         with (
-            patch.object(main_window.filedialog, "askopenfilename", return_value=str(self.source)),
-            patch.object(main_window.simpledialog, "askstring", side_effect=[self.filter, "2001,2003"]),
-            patch.object(main_window.simpledialog, "askfloat", return_value=8.0) as ask_rate,
+            patch.object(main_window, "MediaDiscoveryDialog",
+                         return_value=MagicMock(result=(self.source, "videos", "1996", "2026"))) as dialog,
             patch.object(main_window, "ensure_frozen_bundle_available"),
             patch.object(main_window.threading, "Thread") as worker,
         ):
             ArchiveScoutApp.start(app, override_mode="discover_urls")
         app.build_config.assert_not_called()
-        self.assertEqual(ask_rate.call_args.kwargs["maxvalue"], 8.0)
+        dialog.assert_called_once_with(app, None)
         self.assertEqual(worker.call_args.kwargs["target"], app.run_discovery_worker)
         args = worker.call_args.kwargs["args"]
-        report = self.output / "matching_urls.txt"
-        with patch("archive_scout.cdx.discovery.run_fast_discovery",
-                   return_value=({"urls": report}, {"matches": 0})) as discover:
+        report = self.output / "indexed_urls.txt"
+        with patch("archive_scout.cdx.media_discovery.run_media_discovery",
+                   return_value=({"urls": report}, {"matches": 0, "complete_scope": True})) as discover:
             ArchiveScoutApp.run_discovery_worker(app, *args)
         discover.assert_called_once_with(
-            self.source, self.output / "reports" / "fast-url-discovery", self.filter, "2001", "2003",
-            requests_per_second=8.0, stop_event=app.stop_event, callback=app.on_engine_event,
+            self.source, self.output / "reports" / "domain-media-index", "videos", "1996", "2026",
+            stop_event=app.stop_event, callback=app.on_engine_event,
         )
 
 
