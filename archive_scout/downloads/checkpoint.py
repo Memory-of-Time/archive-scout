@@ -131,19 +131,27 @@ def prove_file(path: Path, row, *, expected_hash=None, expected_size=None,
     if expected_hash and digest == expected_hash and length == int(expected_size or 0):
         return {'content_hash': digest, 'bytes_saved': length, 'source': 'database'}
     # An existing database proof must never be bypassed by weak CDX metadata.
-    # A newer validated receipt can legitimately describe a replacement transfer.
+    # A local receipt alone cannot override conflicting archived evidence.
+    # Already committed SHA-256 proofs above remain readable for legacy projects.
+    from .validation import is_archive_replay, matches_replay_time
+    from ..network.transports import _valid_cdx_digest
+
+    cdx = _valid_cdx_digest(dict(row).get('digest'))
+    actual = base64.b32encode(sha1.digest()).decode('ascii') if cdx else ''
+    if cdx and observed_digests is not None:
+        observed_digests.update(expected_cdx_digest=cdx, actual_candidate_digest=actual)
+    if cdx and actual != cdx:
+        return None
     for receipt in _receipts(receipt_for or path, row):
         if digest == receipt['content_hash'] and length == receipt['bytes_saved']:
+            final = receipt.get('final_url')
+            if is_archive_replay(final) and not matches_replay_time(final, row['timestamp']):
+                return None
             return {**receipt, 'source': 'receipt'}
     if expected_hash:
         return None
-    cdx = str(dict(row).get('digest') or '').upper().removeprefix('SHA1:').rstrip('=')
-    if re.fullmatch(r'[A-Z2-7]{32}', cdx):
-        actual = base64.b32encode(sha1.digest()).decode()
-        if observed_digests is not None:
-            observed_digests.update(expected_cdx_digest=cdx, actual_candidate_digest=actual)
-        if actual == cdx:
-            return {'content_hash': digest, 'bytes_saved': length, 'source': 'cdx'}
+    if cdx:
+        return {'content_hash': digest, 'bytes_saved': length, 'source': 'cdx'}
     return None
 
 

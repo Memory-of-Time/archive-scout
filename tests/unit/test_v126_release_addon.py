@@ -196,7 +196,7 @@ class DiagnosticTests(unittest.TestCase):
             with db:
                 tid=get_or_create_target(db,cfg.targets[0]);upsert_captures(db,rows(),tid,sig)
                 save_coverage_state(db,tid,sig,cfg.from_date,cfg.to_date,None,True,1,None)
-            with patch.object(HttpClient,'get',return_value={'status':200,'data':body,'headers':{'content-type':'text/html'},'final_url':'http://www.example.com/0'}):
+            with patch.object(HttpClient,'get',return_value={'status':200,'data':body,'headers':{'content-type':'text/html'},'final_url':'https://web.archive.org/web/20080101000000id_/http://www.example.com/0'}):
                 download_archive(cfg,db,0,threading.Event(),None,acquire_only=True)
             data=json.loads((root/'diagnostics/text-acquisition/latest.json').read_text())
             self.assertEqual(data['new_saves'],1)

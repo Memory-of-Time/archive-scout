@@ -600,6 +600,7 @@ class HttpClient:
                     "path": response.path,
                     "bytes": response.bytes_written,
                     "content_hash": response.content_hash,
+                    "candidate_digest": getattr(response, "candidate_digest", ""),
                     "preview": response.preview,
                     "status": status,
                     "headers": response.headers,

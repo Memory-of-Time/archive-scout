@@ -212,7 +212,8 @@ def publish_domains(database,config):
             yield '*.' + row[0] + '/*'
     path = config.output_dir / 'reports' / 'domains.txt'
     atomic_write_lines(path,lines())
-    examples = [dict(row) for row in database.execute(f"""SELECT c.id AS capture_id,
+    # A complete export has no examples. Avoid repeating the full gap join.
+    examples = [] if not gaps else [dict(row) for row in database.execute(f"""SELECT c.id AS capture_id,
       COALESCE(NULLIF(ds.error,''),'Not yet processed under this extraction recipe') AS reason
       FROM captures c JOIN documents d ON d.capture_id=c.id
       LEFT JOIN domain_sources ds ON ds.capture_id=c.id AND ds.recipe=? WHERE ({scope})

@@ -142,7 +142,8 @@ BEGIN
     SELECT 1 FROM capture_target_membership WHERE capture_id=NEW.id AND target_id=NEW.target_id);
 END;
 CREATE INDEX IF NOT EXISTS captures_state_idx ON captures(state,download_attempts,timestamp);
-CREATE INDEX IF NOT EXISTS captures_original_idx ON captures(original_url,timestamp);
+-- UNIQUE(original_url,timestamp,query_signature) covers this leftmost prefix.
+-- Keep older projects' existing two-column index; never rebuild it on new ones.
 CREATE INDEX IF NOT EXISTS captures_signature_idx ON captures(query_signature,timestamp);
 CREATE INDEX IF NOT EXISTS captures_download_idx ON captures(query_signature,state,download_attempts,id);
 CREATE INDEX IF NOT EXISTS captures_download_length_idx ON captures(query_signature,state,download_attempts,length,id);

@@ -33,8 +33,10 @@ class DashboardSummaryTests(unittest.TestCase):
 
     def compare(self):
         self.db.commit()
-        actual=read_dashboard_counts(self.path,max_query_seconds=.1)
-        self.assertTrue(actual['_summary'])
+        # Test count integrity separately from the short observer deadline below.
+        actual = read_dashboard_counts(self.path)
+        self.assertTrue(actual.get('_exact'), 'dashboard query did not finish within its deadline')
+        self.assertTrue(actual.get('_summary'), 'dashboard summary unavailable')
         with patch('archive_scout.database.dashboard.read_summary',return_value=None):
             expected=read_dashboard_counts(self.path,max_query_seconds=30)
         self.assertEqual({k:v for k,v in actual.items() if not k.startswith('_')},expected)
@@ -119,6 +121,8 @@ class DashboardSummaryTests(unittest.TestCase):
             connection=real(*args,**kwargs);connection.set_trace_callback(seen.append);return connection
         with patch.object(dashboard.sqlite3,'connect',side_effect=connect):
             counts=read_dashboard_counts(self.path,max_query_seconds=.1)
+        self.assertTrue(counts.get('_exact'), '100 ms observer did not return an exact snapshot')
+        self.assertTrue(counts.get('_summary'))
         self.assertEqual(counts['captures'],30)
         self.assertFalse(any('FROM captures' in sql or 'FROM document_matches' in sql for sql in seen))
 

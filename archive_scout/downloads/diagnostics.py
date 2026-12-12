@@ -375,15 +375,20 @@ class AcquisitionDiagnostics:
             pass
         if self.callback:
             metrics = detail.get('acquisition', {})
+            # The batch snapshot may predate a long scan or report phase.
+            recent_rate = detail.get('operation_save_metrics', {}).get(
+                'recent_saves_per_second', metrics.get('recent_saves_per_second'))
+            samples = detail['timing_sample_counts']
+            responses = sum(detail['response_counts'].values())
             stages = (f"workers {metrics['configured_workers']}; "
                 f"running {metrics['running_tasks']}; completed awaiting owner {metrics['completed_waiting_owner']}; "
                 f"mean owner commit/write wait {self._timing(metrics['avg_owner_commit_seconds'])}; "
                 f"mean payload publication {self._timing(metrics['avg_payload_publication_seconds'])}; "
                 f"queue preparation {metrics['queue_preparation_seconds']:.3f}s. "
                 if metrics else '')
-            if 'recent_saves_per_second' in metrics:
+            if recent_rate is not None:
                 transport = metrics.get('transport', {})
-                stages += (f"Recent saves {metrics['recent_saves_per_second']:.1f}/s (30s); "
+                stages += (f"Recent saves {recent_rate:.1f}/s (30s); "
                            f"last save {self.save_age()}; "
                            f"backend waiters {transport.get('backend_waiters', '?')}; "
                            f"backend probes {transport.get('probe_backends', ())}. ")
@@ -406,5 +411,6 @@ class AcquisitionDiagnostics:
                 f"{self.kind.title()} acquisition health: build {self.build}; new saves {total_saved:,}; "
                 f"failures {dict(self.failures)}; responses {detail['response_counts']}; "
                 f"mean gate wait {self._timing(detail['avg_gate_wait_seconds'])}; "
-                f"mean backend transfer/write time {self._timing(detail['avg_backend_elapsed_seconds'])}. "
+                f"mean backend transfer/write time {self._timing(detail['avg_backend_elapsed_seconds'])} "
+                f"({samples.get('backend_elapsed_seconds', 0)}/{responses} responses timed). "
                 + stages + 'Unfinished captures remain checkpointed.', detail=detail))

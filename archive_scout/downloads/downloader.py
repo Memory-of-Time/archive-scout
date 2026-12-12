@@ -35,11 +35,13 @@ from ..scanning.keywords import compile_prefilter
 from ..scanning.scoring import analyze_content, prepare_analysis_fields
 from ..utils import atomic_write_bytes, hash_text, normalize_search, utc_now
 from .rate_limit import SharedFixedRateLimiter, shared_host_gate
-from .validation import AlternateReplayUnverified, IdentityReplayUnverified, classify_exception
+from .validation import (AlternateReplayUnverified, IdentityReplayUnverified, classify_exception,
+                         check_indexed_body, check_replay_time)
 from .schedule import record_failure, clear_retry, prepare_retry_queue, select_due_retry, automatic_retry_allowed, restore_increased_size_limit
 from .checkpoint import prove_file, write_receipt, discard_receipt, sync_directory
 from .diagnostics import AcquisitionDiagnostics
 from .redirects import make_replay_redirect_validator
+from .outcomes import text_unavailable
 from ..network.replay_turn import ReplayDispatchDeferred, ReplayTurn, replay_turn
 from ..network.transports import RedirectPolicyError, ResilientTransport, _valid_cdx_digest
 
@@ -150,15 +152,24 @@ def _capture_progress_counts(database, config, capture_ids=None, *, prepared_sco
         # Drive explicit retries from selected IDs, not the entire history.
         source = "archive_scout_progress_selection p CROSS JOIN captures c ON c.id=p.id"
     scope = scope_membership_predicate("archive_scout_download_scopes")
-    rows = database.execute(f"SELECT c.state,COUNT(*) FROM {source} WHERE {scope} GROUP BY c.state")
-    return {str(row[0]): int(row[1]) for row in rows}
+    # Keep confirmed unavailable identities distinct from both saves and unresolved errors.
+    rows = database.execute(f"""SELECT c.state, COUNT(*),
+        SUM(CASE WHEN c.state='error' THEN {text_unavailable()} ELSE 0 END)
+        FROM {source} WHERE {scope} GROUP BY c.state""")
+    counts = {}
+    for state, total, settled in rows:
+        counts[state] = total - settled
+        if settled:
+            counts['confirmed_unavailable'] = settled
+    return counts
 
 
 def cumulative_download_progress(database: sqlite3.Connection, config: ProjectConfig,
                                  queued_total: int, capture_ids=None) -> tuple[int, int]:
-    """Acquired/excluded capture identities; failures are unfinished, not progress."""
+    """Count processed identities, including explicit evidence of unavailability."""
     counts = _capture_progress_counts(database, config, capture_ids)
-    return sum(counts.get(state, 0) for state in ('downloaded','downloaded_unscanned','skipped')), sum(counts.values())
+    return sum(counts.get(state, 0) for state in (
+        'downloaded', 'downloaded_unscanned', 'skipped', 'confirmed_unavailable')), sum(counts.values())
 
 
 def prepare_download_rows(
@@ -463,13 +474,16 @@ def fetch_parse_scan(row: sqlite3.Row, config: ProjectConfig, jobs: list[ScanJob
         response = client.get(url, config.max_file_bytes)
     content_type = response["headers"].get("content-type") or response["headers"].get("Content-Type") or row["mimetype"] or ""
     data = response["data"]
+    check_replay_time(url, response, row["timestamp"])
     decision = classify_payload_kind(data, content_type, original)
     if decision.resource_class not in {"text", "media_descriptor"}:
+        check_indexed_body(row, response, data=data)
         raise NonTextResponse(decision.resource_class, decision.reason, content_type)
     raw = decode_bytes(data if scan_now else data[:20000], content_type, detect_missing_charset=scan_now)
     replay_problem = classify_replay_content(raw, response["final_url"])
     if replay_problem:
         raise RuntimeError(replay_problem)
+    check_indexed_body(row, response, data=data)
     # Publish validated replay bytes before expensive local parsing/scoring.
     # Even a failed parser or SQLite transaction must not force reacquisition.
     path = capture_path(config.output_dir, int(row["id"]), row["timestamp"], original)
@@ -547,6 +561,7 @@ def fetch_retain_streamed(row: sqlite3.Row, config: ProjectConfig, client: HttpC
     recovery_error = IdentityReplayUnverified if retry_variant == "identity" else AlternateReplayUnverified
     url = (replay_url(row["timestamp"], original, "if_") if retry_variant == "alternate"
            else replay_url(row["timestamp"], original))
+    file_stage = "transfer"
     try:
         try:
             response = client.download_to_path(
@@ -566,17 +581,22 @@ def fetch_retain_streamed(row: sqlite3.Row, config: ProjectConfig, client: HttpC
         if retry_variant:
             if response["final_url"] != url:
                 raise recovery_error(f'{retry_variant.title()} replay changed the capture URL or timestamp', response)
+            check_replay_time(url, response, row["timestamp"])
             observed_digests = {}
             proof = prove_file(stage, row, observed_digests=observed_digests)
             if (not proof or proof['source'] != 'cdx' or proof['content_hash'] != response["content_hash"]
                     or proof['bytes_saved'] != int(response["bytes"])):
                 raise recovery_error(f'{retry_variant.title()} replay bytes did not match the indexed digest',
                                      response, observed_digests)
+        else:
+            check_replay_time(url, response, row["timestamp"])
         content_type = (response["headers"].get("content-type") or
                         response["headers"].get("Content-Type") or row["mimetype"] or "")
         preview = response["preview"]
         decision = classify_payload_kind(preview, content_type, original)
         if decision.resource_class not in {"text", "media_descriptor"}:
+            if not retry_variant:
+                check_indexed_body(row, response, path=stage)
             raise NonTextResponse(decision.resource_class, decision.reason, content_type)
         # A recognizable archive error shell is not a saved original document.
         try:
@@ -590,15 +610,23 @@ def fetch_retain_streamed(row: sqlite3.Row, config: ProjectConfig, client: HttpC
             if retry_variant:
                 raise recovery_error(f'{retry_variant.title()} replay returned an archive error response: {replay_problem}', response)
             raise RuntimeError(replay_problem)
+        file_stage = "validate_file"
         if int(response["bytes"]) != stage.stat().st_size:
             raise OSError("streamed replay byte count differs from retained file")
+        if not retry_variant:
+            check_indexed_body(row, response, path=stage)
         publish_started = time.monotonic()
+        file_stage = "open_for_sync"
         with stage.open("rb+") as stream:
+            file_stage = "fsync"
             os.fsync(stream.fileno())
+        file_stage = "receipt"
         write_receipt(path, row, {"content_hash": response["content_hash"],
             "bytes_saved": int(response["bytes"]), "http_status": response["status"],
             "final_url": response["final_url"], "response_content_type": content_type})
+        file_stage = "replace"
         os.replace(stage, path)
+        file_stage = "directory_sync"
         sync_directory(path.parent)
         publish_seconds = time.monotonic() - publish_started
         return {"network_and_pacing_seconds": publish_started-acquisition_started,
@@ -608,13 +636,25 @@ def fetch_retain_streamed(row: sqlite3.Row, config: ProjectConfig, client: HttpC
             "response_content_type": content_type, "deferred_scan": True,
             "encoding_recovery": response.get("encoding_recovery", ""),
             "replay_retry_variant": retry_variant}
+    except OSError as exc:
+        exc.scout_file_stage = file_stage
+        exc.scout_path_length = len(str(stage))
+        raise
     finally:
         # A partial text replay is NOT a resumable media transfer.  Discard
         # both its bytes and HTTPX range/ETag sidecar.  A stale sidecar without
         # its prefix could otherwise cause a future request to attempt an
         # invalid partial replay or leak per-capture staging metadata.
-        stage.unlink(missing_ok=True)
-        stage.with_name(stage.name + ".resume.json").unlink(missing_ok=True)
+        # Preserve the original error (in particular ENOSPC) if cleanup fails.
+        failed = sys.exc_info()[0] is not None
+        for artifact in (stage, stage.with_name(stage.name + ".resume.json")):
+            try:
+                artifact.unlink(missing_ok=True)
+            except OSError as exc:
+                if not failed:
+                    exc.scout_file_stage = "cleanup"
+                    exc.scout_path_length = len(str(artifact))
+                    raise
 
 
 def _save_payload_evidence(database: sqlite3.Connection, result: dict) -> None:
@@ -735,6 +775,7 @@ def download_archive(
     cumulative_total = sum(progress_counts.values())
     retained = sum(progress_counts.get(state, 0) for state in ('downloaded','downloaded_unscanned'))
     excluded = progress_counts.get('skipped', 0)
+    unavailable = progress_counts.get('confirmed_unavailable', 0)
     queue_preparation_seconds = time.monotonic()-queue_started
     initial_queue_size = total
     database.commit()
@@ -742,9 +783,12 @@ def download_archive(
         if callback:
             callback(ProgressEvent(
                 "download",
-                f"No captures eligible in this batch; text acquisition satisfied {retained+excluded:,}/{cumulative_total:,}; "
-                f"retained {retained:,}; excluded/routed {excluded:,}. This does not certify complete inventory or scanning.",
-                retained+excluded, cumulative_total,
+                f"No captures eligible in this batch; text acquisition processed {retained+excluded+unavailable:,}/{cumulative_total:,}; "
+                f"retained {retained:,}; excluded/routed {excluded:,}; confirmed unavailable {unavailable:,}. This does not certify complete inventory or scanning.",
+                retained+excluded+unavailable, cumulative_total,
+                {"captures_retained": retained, "captures_excluded_or_routed": excluded,
+                 "captures_unavailable": unavailable, "captures_satisfied": retained+excluded+unavailable,
+                 "capture_total": cumulative_total, "new_saves": 0},
             ))
         if not acquire_only:
             from ..scanning.pending import scan_pending_saved
@@ -831,6 +875,9 @@ def download_archive(
                 connection.execute("PRAGMA recursive_triggers=ON")
                 connection.execute("PRAGMA busy_timeout=1500")
                 connection.execute("PRAGMA temp_store=FILE")
+                # One immutable operation scope can serve every scanner wake.
+                # Keep memory bounded for very large multi-target selections.
+                single_scope = config.for_target(config.targets[0]) if len(config.targets) == 1 else None
                 while not stop_event.is_set():
                     scanner_wakeup.wait(2.0)
                     scanner_wakeup.clear()
@@ -839,9 +886,10 @@ def download_archive(
                             break
                         # Bounded per-document bytes and CPU-side worker count;
                         # do not multiply network worker thread count here.
-                        scan_pending_saved(connection, config.for_target(target), jobs,
+                        scan_pending_saved(connection, single_scope or config.for_target(target), jobs,
                             stop_event, callback, workers=max(1, min(4, (os.cpu_count() or 2)//2)),
-                            write_lock=database_write_lock, reconcile_legacy=needs_reconciliation)
+                            write_lock=database_write_lock,
+                            reconcile_legacy=needs_reconciliation and not reconciliation_finished)
                     if needs_reconciliation and not stop_event.is_set():
                         reconciliation_finished[:] = [True]
                     if scanner_finish.is_set():
@@ -953,6 +1001,10 @@ def download_archive(
                         now-idle_wait_started if idle_wait_started is not None else 0.0),
                     'dispatch_deferrals_before_request': dispatch_deferrals,
                     'parked_captures': len(parked),
+                    'buffered_fresh_captures': len(fresh_rows),
+                    'fresh_cursor_open': bool(fresh_remaining),
+                    'batch_attempts_completed': completed,
+                    'batch_attempts_admitted': total,
                     'database_admission_busy': dict(admission_busy),
                     'batch_phase': batch_phase,
                     'cleanup_seconds': time.monotonic()-cleanup_started if cleanup_started is not None else 0.0,
@@ -1041,8 +1093,9 @@ def download_archive(
                                 if rows:
                                     ids = [int(row['id']) for row in rows]
                                     fields = ','.join('?' for _ in ids)
-                                    current = {int(row['id']): row for row in database.execute("""
-                                        SELECT c.*, CASE WHEN c.state='error' THEN COALESCE((
+                                    current = {int(row['id']): row for row in database.execute(f"""
+                                        SELECT c.*, CASE WHEN c.state='error' THEN {text_unavailable()}
+                                            ELSE 0 END AS was_unavailable, CASE WHEN c.state='error' THEN COALESCE((
                                             SELECT CASE
                                                 WHEN s.last_category!='identity_replay_unverified'
                                                 AND NOT EXISTS (SELECT 1 FROM errors e INDEXED BY errors_capture_lookup_idx
@@ -1359,11 +1412,15 @@ def download_archive(
                         if retained_after_failure is not None:
                             scanner_wakeup.set()
                     completed += 1
+                    is_unavailable = 0
                     if outcome_state is None:
                         # Failures can still leave a valid retained checkpoint
                         # when a later parse/commit stage fails. Read one ID,
                         # never recount the project on the acquisition hot path.
-                        outcome_state = database.execute("SELECT state FROM captures WHERE id=?", (row['id'],)).fetchone()[0]
+                        outcome_state, is_unavailable = database.execute(
+                            f"SELECT c.state, {text_unavailable()} FROM captures c WHERE c.id=?",
+                            (row['id'],)).fetchone()
+                    unavailable += is_unavailable - row['was_unavailable']
                     was_retained = row['state'] in {'downloaded','downloaded_unscanned'}
                     retained += int(outcome_state in {'downloaded','downloaded_unscanned'}) - int(was_retained)
                     excluded += int(outcome_state == 'skipped') - int(row['state'] == 'skipped')
@@ -1375,19 +1432,19 @@ def download_archive(
                     diagnostics.summary(saved_this_pass)
                     rate = diagnostics.save_metrics()['recent_saves_per_second']
                     invocation_rate = saved_this_pass / elapsed
-                    cumulative_completed = max(0, min(cumulative_total, retained + excluded))
+                    cumulative_completed = max(0, min(cumulative_total, retained + excluded + unavailable))
                     observe_owner('outcome', time.monotonic() - outcome_started)
                     callback_started = time.monotonic()
                     if callback:
                         callback(
                             ProgressEvent(
                                 "download",
-                                f"{'Retry batch' if capture_ids else 'Text acquisition'} satisfied {cumulative_completed:,}/{cumulative_total:,}; "
+                                f"{'Retry batch' if capture_ids else 'Text acquisition'} processed {cumulative_completed:,}/{cumulative_total:,}; "
                                 f"retained {retained:,}; excluded/routed {excluded:,}; "
                                 f"attempt outcomes {completed:,}/{total:,}; newly saved {saved_this_pass:,}; "
                                 f"operation new saves {diagnostics.phase_saved_base+saved_this_pass:,}; "
                                 f"matches committed asynchronously; errors {failures:,}; recent successful saves {rate:.1f}/s (30s); "
-                                f"unavailable outcomes {unavailable_failures:,}; "
+                                f"confirmed unavailable {unavailable:,}; "
                                 f"acquisition average {invocation_rate:.1f}/s; "
                                 f"batch average including preparation {saved_this_pass/max(.001,now-operation_started):.1f}/s",
                                 cumulative_completed,
@@ -1403,6 +1460,7 @@ def download_archive(
                                     "retry_batch": bool(capture_ids),
                                     "captures_satisfied": cumulative_completed,
                                     "captures_retained": retained,
+                                    "captures_unavailable": unavailable,
                                     "captures_excluded_or_routed": excluded,
                                     "capture_total": cumulative_total,
                                     "attempt_outcomes": completed,

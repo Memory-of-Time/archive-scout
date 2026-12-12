@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+import base64
+import hashlib
 import re
 import urllib.error
+import urllib.parse
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 
 from ..network.replay_turn import ReplayTurnExpired, ReplayTurnInterrupted
 
@@ -25,7 +30,86 @@ class IdentityReplayUnverified(AlternateReplayUnverified):
     """The exact replay without negotiated compression could not be proven."""
 
 
+class ReplayTimestampMismatch(IdentityReplayUnverified):
+    """A redirected replay cannot establish the requested instant."""
+
+
+def check_replay_time(request_url, response, timestamp):
+    """Check Wayback's timestamp separately from redirect host policy.
+
+    Injected non-Wayback endpoints (local fixtures) have no replay envelope.
+    A changed original permitted by explicit redirect policy retains its final URL.
+    """
+    final = response.get("final_url")
+    if final != request_url and is_archive_replay(request_url) and not matches_replay_time(final, timestamp):
+        raise ReplayTimestampMismatch("Replay did not establish the selected timestamp", response)
+    headers = response.get("headers", {})
+    reported = headers.get("memento-datetime") or headers.get("Memento-Datetime")
+    if reported:
+        try:
+            instant = parsedate_to_datetime(reported)
+            if instant.tzinfo is None:
+                instant = instant.replace(tzinfo=timezone.utc)
+            observed = instant.astimezone(timezone.utc).strftime("%Y%m%d%H%M%S")
+        except (TypeError, ValueError, OverflowError):
+            raise ReplayTimestampMismatch("Invalid Memento-Datetime on replay", response) from None
+        if observed != str(timestamp):
+            raise ReplayTimestampMismatch("Memento-Datetime conflicts with the selected timestamp", response)
+
+
+def is_archive_replay(url):
+    try:
+        parts = urllib.parse.urlsplit(str(url))
+    except ValueError:
+        return False
+    return parts.hostname in {"web.archive.org", "wwwb-app0.us.archive.org"}
+
+
+def matches_replay_time(url, timestamp):
+    if not is_archive_replay(url):
+        return False
+    path = urllib.parse.urlsplit(str(url)).path
+    match = re.match(r"^/web/([0-9]{14})(?:[a-z0-9]+_)?/https?://", path, re.I)
+    return bool(match and match[1] == str(timestamp))
+
+
+def check_indexed_body(row, response, *, data=None, path=None):
+    """Require comparable CDX SHA-1 proof before publishing a new body.
+
+    This is the decoded candidate, independent of the local SHA-256 receipt.
+    Native streaming backends compute both hashes in the same write pass.
+    Range resumes and older clients may need a bounded second pass.
+    """
+    from ..network.transports import PayloadDigestMismatch, _valid_cdx_digest, response_diagnostic
+
+    expected = _valid_cdx_digest(row["digest"] if "digest" in row.keys() else "")
+    if not expected:
+        return
+    actual = response.get("candidate_digest") if data is None else None
+    if not actual:
+        candidate = hashlib.sha1()
+        if data is not None:
+            candidate.update(data)
+        else:
+            with path.open("rb") as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    candidate.update(block)
+        actual = base64.b32encode(candidate.digest()).decode("ascii")
+    if actual == expected:
+        return
+    error = PayloadDigestMismatch("Retained representation conflicts with the indexed CDX SHA-1")
+    error.representation_diagnostic = {
+        **response_diagnostic(response["status"], response["headers"], response["final_url"]),
+        "expected_cdx_digest": expected, "actual_candidate_digest": actual,
+        "received_sha256": response.get("content_hash") or (hashlib.sha256(data).hexdigest() if data is not None else ""),
+        "decoded_bytes_received": len(data) if data is not None else response["bytes"],
+    }
+    raise error
+
+
 def classify_exception(exc: Exception) -> tuple[str, int | None, bool]:
+    if isinstance(exc, ReplayTimestampMismatch):
+        return "replay_timestamp_mismatch", None, True
     if isinstance(exc, IdentityReplayUnverified):
         return "identity_replay_unverified", None, True
     if isinstance(exc, AlternateReplayUnverified):

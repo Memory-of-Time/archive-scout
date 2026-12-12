@@ -250,7 +250,9 @@ class ErrorRun:
         evidence = {}
         for error in exception_chain(exc):
             details = {'type': type(error).__name__, 'message': self.safe_text(error)[:500]}
-            for name in ('errno', 'winerror', 'curl_code', 'status'):
+            if isinstance(error, OSError) and getattr(error, 'scout_file_stage', None):
+                details['file_stage'] = self.safe_text(error.scout_file_stage)[:32]
+            for name in ('errno', 'winerror', 'curl_code', 'status', 'scout_path_length'):
                 value = getattr(error, name, None)
                 if type(value) is int:
                     details[name] = value

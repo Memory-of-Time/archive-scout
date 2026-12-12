@@ -119,7 +119,7 @@ class MediaRepresentation(unittest.TestCase):
         class Fixture:
             def download_to_path(self,url,path,max_bytes,**_kwargs):
                 Path(path).write_bytes(body)
-                return MediaRepresentation.response(body,headers={'content-type':'text/html'})
+                return dict(MediaRepresentation.response(body,headers={'content-type':'text/html'}), final_url=url)
         with tempfile.TemporaryDirectory() as tmp:
             cfg=ProjectConfig(Path(tmp), targets=['example.org/*'],keywords=[]).normalized()
             row={'id':1,'original_url':'http://example.org/clip.mp4','timestamp':'20080101000000','digest':'','extension':'.mp4'}

@@ -161,6 +161,7 @@ class TransportFileResponse:
     preview: bytes
     backend: str
     elapsed: float
+    candidate_digest: str = ""
 
 
 def is_transport_timeout(exc: BaseException) -> bool:
@@ -289,6 +290,7 @@ def _write_limited(
     preview_bytes: int = 20_000,
     preserve_on_stream_error: bool = False,
     response_metadata: dict | None = None,
+    candidate_hash=None,
 ) -> tuple[int, str, bytes]:
     destination.parent.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256()
@@ -306,6 +308,8 @@ def _write_limited(
                     raise RuntimeError(f"response exceeds {max_bytes:,} bytes")
                 handle.write(chunk)
                 digest.update(chunk)
+                if candidate_hash is not None:
+                    candidate_hash.update(chunk)
                 if len(preview) < preview_bytes:
                     preview.extend(chunk[: preview_bytes - len(preview)])
         return total, digest.hexdigest(), bytes(preview)
@@ -354,7 +358,7 @@ class ContentEncodingMismatch(IncompleteRepresentationError):
 
 
 class PayloadDigestMismatch(IncompleteRepresentationError):
-    """A proposed header repair did not match the selected archived payload."""
+    """The candidate representation did not match the indexed archived payload."""
 
 
 _SUPPORTED_CONTENT_CODINGS = frozenset({'', 'identity', 'gzip', 'x-gzip', 'deflate', 'br'})
@@ -1022,10 +1026,12 @@ class HttpxBackend:
                 raw_chunks = response.iter_raw() if not retain_partial else response.iter_bytes(64 * 1024)
                 verified_chunks = (_decoded_verified_chunks(raw_chunks, fields, stop_event, expected_digest=expected_digest)
                                    if not retain_partial else raw_chunks)
+                candidate = hashlib.sha1() if _valid_cdx_digest(expected_digest) else None
                 total, content_hash, preview = _write_limited(
                     verified_chunks,
                     destination, max_bytes, stop_event,
                     preserve_on_stream_error=retain_partial,
+                    candidate_hash=candidate,
                     response_metadata=response_diagnostic(response.status_code, fields, str(response.url)),
                 )
             except (Stopped, httpx.HTTPError, OSError, TimeoutError):
@@ -1044,6 +1050,7 @@ class HttpxBackend:
                 path=destination,
                 bytes_written=total,
                 content_hash=content_hash,
+                candidate_digest=base64.b32encode(candidate.digest()).decode('ascii') if candidate is not None else '',
                 preview=preview,
                 backend=self.name,
                 elapsed=time.monotonic() - started,
@@ -1317,10 +1324,12 @@ class Urllib3Backend:
             announced = response.headers.get("Content-Length")
             if announced and str(announced).isdigit() and int(announced) > max_bytes:
                 raise RuntimeError(f"response exceeds {max_bytes:,} bytes")
+            candidate = hashlib.sha1() if _valid_cdx_digest(expected_digest) else None
             total, content_hash, preview = _write_limited(
                 _decoded_verified_chunks(self._download_chunks(response),
                                          fields, stop_event, expected_digest=expected_digest),
                 destination, max_bytes, stop_event,
+                candidate_hash=candidate,
                 response_metadata=response_diagnostic(response.status, fields, current_url),
             )
             result = TransportFileResponse(
@@ -1330,6 +1339,7 @@ class Urllib3Backend:
                 path=destination,
                 bytes_written=total,
                 content_hash=content_hash,
+                candidate_digest=base64.b32encode(candidate.digest()).decode('ascii') if candidate is not None else '',
                 preview=preview,
                 backend=self.name,
                 elapsed=time.monotonic() - started,
@@ -1661,13 +1671,16 @@ class CurlBackend:
                     yield from iter(lambda: raw.read(64 * 1024), b"")
                     if proc.returncode == 18:
                         raise CurlTransportError(18, (stderr or 'curl: incomplete transfer').strip())
+                candidate = hashlib.sha1() if _valid_cdx_digest(expected_digest) else None
                 size, content_hash, preview = _write_limited(
                     _decoded_verified_chunks(raw_chunks(), parsed_headers, stop_event, expected_digest=expected_digest),
                     destination, max_bytes, stop_event,
+                    candidate_hash=candidate,
                     response_metadata=response_diagnostic(status, parsed_headers, final_url))
             return TransportFileResponse(
                 status=status, headers=parsed_headers, final_url=final_url,
                 path=destination, bytes_written=size, content_hash=content_hash,
+                candidate_digest=base64.b32encode(candidate.digest()).decode('ascii') if candidate is not None else '',
                 preview=preview, backend=self.name, elapsed=time.monotonic() - started,
             )
 

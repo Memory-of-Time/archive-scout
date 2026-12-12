@@ -69,6 +69,16 @@ class Fixture(unittest.TestCase):
 
 
 class PassOutcomes(Fixture):
+    def test_only_current_confirmed_unavailability_counts_as_processed(self):
+        from archive_scout.downloads.downloader import cumulative_download_progress
+        cid = self.capture()
+        self.failure(cid, 'missing_capture')
+        self.failure(self.capture('http://example.org/b'), 'timeout', retryable=True)
+        self.assertEqual(cumulative_download_progress(self.db, self.cfg, 0), (1, 2))
+        self.assertEqual(cumulative_download_progress(self.db, self.cfg, 0, [cid]), (1, 1))
+        self.failure(cid, 'payload_digest_mismatch', retryable=True)
+        self.assertEqual(cumulative_download_progress(self.db, self.cfg, 0), (0, 2))
+
     def test_unavailable_outcomes_finish_without_erasing_evidence_or_resume(self):
         for category in ('missing_capture', 'wayback_excluded', 'robots_blocked'):
             self.failure(self.capture('http://example.org/' + category), category)

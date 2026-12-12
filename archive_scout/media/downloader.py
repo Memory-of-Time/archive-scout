@@ -19,7 +19,7 @@ from ..downloads.redirects import make_replay_redirect_validator
 from ..database.repositories import blocked_site_reasons, record_error, record_site_issue, save_media_success
 from ..downloads.downloader import replay_url, _storage_full, StorageFullError
 from ..downloads.rate_limit import SharedFixedRateLimiter, shared_host_gate
-from ..downloads.validation import classify_exception
+from ..downloads.validation import classify_exception, check_indexed_body, check_replay_time
 from ..downloads.diagnostics import AcquisitionDiagnostics
 from ..downloads.checkpoint import sync_directory
 from ..content import classify_replay_content
@@ -276,7 +276,9 @@ def fetch_media(row: sqlite3.Row, config: ProjectConfig, client: HttpClient,
         or ""
     ).casefold()
     try:
+        check_replay_time(media_replay_url(row), response, row["timestamp"])
         validate_media_representation(response, path_hint=str(row["original_url"]))
+        check_indexed_body(row, response, path=temp)
     except Exception:
         # A rejected response is never published over previously verified bytes.
         # The error remains a recoverable capture obligation in the database.
