@@ -14,6 +14,16 @@ PERSISTENT_NETWORK_CATEGORIES = frozenset({
 })
 
 
+# Alternate and identity replay are the two materially different recovery
+# representations. Never confuse their failures with transport outages.
+REPRESENTATION_FAILURES = frozenset({
+    'incomplete_representation', 'payload_digest_mismatch', 'content_encoding_mismatch',
+    'identity_replay_unverified', 'alternate_replay_unverified', 'replay_timestamp_mismatch',
+})
+REPRESENTATION_ATTEMPT_LIMIT = 3
+REPRESENTATION_HOLD = 'failed_nonretryable:representation_hold'
+
+
 def automatic_retry_allowed(capture_id='c.id'):
     return f"""NOT EXISTS (SELECT 1 FROM capture_routing decision
         WHERE decision.capture_id={capture_id} AND
@@ -22,11 +32,24 @@ def automatic_retry_allowed(capture_id='c.id'):
          OR decision.routing GLOB 'failed_size_limit:*'))"""
 
 
-def selected_retry_allowed(capture_id='c.id'):
-    return f"""({automatic_retry_allowed(capture_id)} OR EXISTS (
+def selected_retry_allowed(capture_id='c.id', *, config=None):
+    # An explicit category recheck must not revive an unrelated latest hold.
+    by_id = config is None or bool(config.retry_capture_ids)
+    categories = set(config.retry_error_categories) if config is not None else set()
+    allowed = []
+    if by_id or 'missing_capture' in categories:
+        allowed.append("selected.routing='failed_nonretryable:missing_capture'")
+    if by_id or 'oversized_response' in categories:
+        allowed.append("selected.routing='failed_nonretryable:oversized_response'")
+        allowed.append("selected.routing GLOB 'failed_size_limit:*'")
+    if by_id or categories & REPRESENTATION_FAILURES:
+        allowed.append("selected.routing='failed_nonretryable:representation_hold'")
+    automatic = automatic_retry_allowed(capture_id)
+    if not allowed:
+        return automatic
+    return f"""({automatic} OR EXISTS (
         SELECT 1 FROM capture_routing selected WHERE selected.capture_id={capture_id}
-        AND (selected.routing IN ('failed_nonretryable:missing_capture','failed_nonretryable:oversized_response')
-             OR selected.routing GLOB 'failed_size_limit:*')))"""
+        AND ({' OR '.join(allowed)})))"""
 
 
 def restore_increased_size_limit(database, config, *, prepared_scope=False):
@@ -52,11 +75,32 @@ def restore_increased_size_limit(database, config, *, prepared_scope=False):
 
 
 
+def _representation_attempts(database, capture_id, category):
+    # record_error has already persisted/coalesced this outcome in the same
+    # owner transaction. Count unresolved representation outcomes across all
+    # three variants, including older builds and intervening network failures.
+    categories = sorted(REPRESENTATION_FAILURES)
+    fields = ','.join('?' for _ in categories)
+    history = database.execute(f"""SELECT COALESCE(SUM(attempt_count),0)
+        FROM errors INDEXED BY errors_capture_lookup_idx WHERE capture_id=?
+        AND operation='download' AND resolved=0 AND ignored=0 AND category IN ({fields})""",
+        (capture_id, *categories)).fetchone()[0]
+    # Keep the scheduling API usable by direct callers that have not recorded
+    # an error row. Normal acquisition uses the durable Errors history above.
+    previous = database.execute("SELECT failure_count,last_category FROM text_retry_schedule WHERE capture_id=?",
+                                (capture_id,)).fetchone()
+    fallback = int(previous[0])+1 if previous and previous[1] in REPRESENTATION_FAILURES else 1
+    return int(history) if history else fallback
+
+
 def record_failure(database: sqlite3.Connection, capture_id: int, category: str,
                    status: int | None, retryable: bool, base_seconds: float,
                    max_seconds: float, *, max_bytes: int | None = None,
-                   not_before: float = 0.0, stage_ready: bool = True) -> None:
-    routing = ('failed' if retryable else
+                   not_before: float = 0.0, stage_ready: bool = True) -> bool:
+    """Return True only when a representation hold is newly recorded."""
+    held = (retryable and category in REPRESENTATION_FAILURES and
+            _representation_attempts(database, capture_id, category) >= REPRESENTATION_ATTEMPT_LIMIT)
+    routing = (REPRESENTATION_HOLD if held else 'failed' if retryable else
                f'failed_size_limit:{int(max_bytes)}' if category=='oversized_response' and max_bytes is not None
                else f'failed_nonretryable:{category}')
     database.execute("""INSERT INTO capture_routing
@@ -64,9 +108,12 @@ def record_failure(database: sqlite3.Connection, capture_id: int, category: str,
         VALUES(?,'unknown','retry:latest_outcome',0,?,?)
         ON CONFLICT(capture_id) DO UPDATE SET routing=excluded.routing,updated_at=excluded.updated_at""",
         (capture_id,routing,utc_now()))
-    if not retryable:
+    if held or not retryable:
         clear_retry(database,capture_id)
-        return
+        # The underlying Errors rows remain unresolved and retryable for a
+        # deliberate selected recheck. The routing decision blocks all normal
+        # retry sweeps and does not make the capture confirmed unavailable.
+        return bool(held)
     previous = database.execute(
         "SELECT failure_count FROM text_retry_schedule WHERE capture_id=?", (capture_id,)
     ).fetchone()
@@ -91,6 +138,7 @@ def record_failure(database: sqlite3.Connection, capture_id: int, category: str,
     run = active_error_run.get()
     if run is not None:
         run.retry_scheduled(capture_id, category, status, next_eligible_at, count, kind='text')
+    return False
 
 
 def clear_retry(database: sqlite3.Connection, capture_id: int) -> None:
@@ -163,7 +211,8 @@ def select_due_retry(database, now, *, persistent=False):
 
 
 def explicit_recheck_requested(config):
-    return bool(config.retry_capture_ids or {'missing_capture','oversized_response'} & set(config.retry_error_categories))
+    return bool(config.retry_capture_ids or ({'missing_capture','oversized_response'} | REPRESENTATION_FAILURES)
+                & set(config.retry_error_categories))
 
 
 def explicit_error_predicate(config, alias='e'):

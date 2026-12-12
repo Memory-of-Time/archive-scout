@@ -38,6 +38,7 @@ from .rate_limit import SharedFixedRateLimiter, shared_host_gate
 from .validation import (AlternateReplayUnverified, IdentityReplayUnverified, classify_exception,
                          check_indexed_body, check_replay_time)
 from .schedule import record_failure, clear_retry, prepare_retry_queue, select_due_retry, automatic_retry_allowed, restore_increased_size_limit
+from .representation import LayerProof
 from .checkpoint import prove_file, write_receipt, discard_receipt, sync_directory
 from .diagnostics import AcquisitionDiagnostics
 from .redirects import make_replay_redirect_validator
@@ -372,30 +373,44 @@ def prepare_download_rows(
             database.commit()
 
         def windows():
-            cursor = 0
-            while cursor < high_water:
-                upper = min(high_water, cursor + 2000)
-                chunk = database.execute(base_query + " AND c.id>? AND c.id<=? ORDER BY c.id",
-                                         (*params, cursor, upper)).fetchall()
-                from ..scanning.pending import _sqlite_write_busy
-                while True:
-                    try:
-                        selected, skipped = stage_chunk(chunk)
-                        break
-                    except sqlite3.OperationalError as exc:
-                        if not _sqlite_write_busy(exc):
-                            raise
-                        if stop_event is not None and stop_event.wait(0.1):
-                            raise Stopped
-                        if stop_event is None:
-                            raise
-                cursor = upper
-                rows = database.execute("""SELECT c.* FROM archive_scout_download_queue q
-                    CROSS JOIN captures c ON c.id=q.id
-                    ORDER BY CASE WHEN c.state='error' THEN 1 ELSE 0 END,q.priority,q.length,q.id""").fetchall()
-                if len(rows) != selected:
-                    raise RuntimeError("Text acquisition window does not match its staged queue")
-                yield rows, skipped
+            # Do not let an early ID window full of historical failures hide
+            # untouched work in later windows. Indexed due retries can still
+            # interleave during the fresh lane; the second lane also handles
+            # legacy errors without a persistent schedule. Revisit eligibility
+            # from the start on Resume; durable capture states, not a volatile
+            # cursor, determine what can be claimed after a crash.
+            lanes = (" AND c.state!='error'", " AND c.state='error'") if (
+                "error" in states and any(state != "error" for state in states)) else ("",)
+            for lane in lanes:
+                cursor = 0
+                while cursor < high_water:
+                    if stop_event is not None and stop_event.is_set():
+                        raise Stopped
+                    upper = min(high_water, cursor + 2000)
+                    chunk = database.execute(base_query + lane + " AND c.id>? AND c.id<=? ORDER BY c.id",
+                                             (*params, cursor, upper)).fetchall()
+                    if not chunk:
+                        cursor = upper
+                        continue
+                    from ..scanning.pending import _sqlite_write_busy
+                    while True:
+                        try:
+                            selected, skipped = stage_chunk(chunk)
+                            break
+                        except sqlite3.OperationalError as exc:
+                            if not _sqlite_write_busy(exc):
+                                raise
+                            if stop_event is not None and stop_event.wait(0.1):
+                                raise Stopped
+                            if stop_event is None:
+                                raise
+                    cursor = upper
+                    rows = database.execute("""SELECT c.* FROM archive_scout_download_queue q
+                        CROSS JOIN captures c ON c.id=q.id
+                        ORDER BY CASE WHEN c.state='error' THEN 1 ELSE 0 END,q.priority,q.length,q.id""").fetchall()
+                    if len(rows) != selected:
+                        raise RuntimeError("Text acquisition window does not match its staged queue")
+                    yield rows, skipped
 
         return None, windows()
 
@@ -553,6 +568,7 @@ def fetch_retain_streamed(row: sqlite3.Row, config: ProjectConfig, client: HttpC
     stage.parent.mkdir(parents=True, exist_ok=True)
     # No unvalidated prefix may be reused as if it were a complete capture.
     stage.unlink(missing_ok=True)
+    layer_proof = LayerProof(path, row, config.max_file_bytes)
     indexed_digest = str(row["digest"] or "") if "digest" in row.keys() else ""
     retry_variant = ""
     if _valid_cdx_digest(indexed_digest) and isinstance(client, HttpClient):
@@ -566,14 +582,15 @@ def fetch_retain_streamed(row: sqlite3.Row, config: ProjectConfig, client: HttpC
     file_stage = "transfer"
     try:
         try:
-            response = client.download_to_path(
-                url, stage, config.max_file_bytes,
-                redirect_validator=make_replay_redirect_validator(config, original,
-                    skip_redirects=bool(retry_variant) or not config.download_external_redirects),
-                **({"expected_digest": indexed_digest, "retain_partial": False}
-                   if isinstance(client, HttpClient) else {}),
-                **({"identity_encoding": True} if retry_variant == "identity" else {}),
-            )
+            with layer_proof.activate():
+                response = client.download_to_path(
+                    url, stage, config.max_file_bytes,
+                    redirect_validator=make_replay_redirect_validator(config, original,
+                        skip_redirects=bool(retry_variant) or not config.download_external_redirects),
+                    **({"expected_digest": indexed_digest, "retain_partial": False}
+                       if isinstance(client, HttpClient) else {}),
+                    **({"identity_encoding": True} if retry_variant == "identity" else {}),
+                )
         except Exception as exc:
             if retry_variant and (isinstance(exc, (PermanentRequestError, RedirectPolicyError))
                     or classify_exception(exc)[0] in {'incomplete_representation',
@@ -586,8 +603,9 @@ def fetch_retain_streamed(row: sqlite3.Row, config: ProjectConfig, client: HttpC
             check_replay_time(url, response, row["timestamp"])
             observed_digests = {}
             proof = prove_file(stage, row, observed_digests=observed_digests)
-            if (not proof or proof['source'] != 'cdx' or proof['content_hash'] != response["content_hash"]
-                    or proof['bytes_saved'] != int(response["bytes"])):
+            if (not layer_proof.matches(response, url) and
+                    (not proof or proof['source'] != 'cdx' or proof['content_hash'] != response["content_hash"]
+                     or proof['bytes_saved'] != int(response["bytes"]))):
                 raise recovery_error(f'{retry_variant.title()} replay bytes did not match the indexed digest',
                                      response, observed_digests)
         else:
@@ -598,7 +616,8 @@ def fetch_retain_streamed(row: sqlite3.Row, config: ProjectConfig, client: HttpC
         decision = classify_payload_kind(preview, content_type, original)
         if decision.resource_class not in {"text", "media_descriptor"}:
             if not retry_variant:
-                check_indexed_body(row, response, path=stage)
+                check_indexed_body(row, response, path=stage,
+                                   representation_proof=layer_proof, request_url=url)
             raise NonTextResponse(decision.resource_class, decision.reason, content_type)
         # A recognizable archive error shell is not a saved original document.
         try:
@@ -616,16 +635,20 @@ def fetch_retain_streamed(row: sqlite3.Row, config: ProjectConfig, client: HttpC
         if int(response["bytes"]) != stage.stat().st_size:
             raise OSError("streamed replay byte count differs from retained file")
         if not retry_variant:
-            check_indexed_body(row, response, path=stage)
+            check_indexed_body(row, response, path=stage,
+                               representation_proof=layer_proof, request_url=url)
         publish_started = time.monotonic()
         file_stage = "open_for_sync"
         with stage.open("rb+") as stream:
             file_stage = "fsync"
             os.fsync(stream.fileno())
+        file_stage = "representation_proof"
+        proof_id = layer_proof.publish(response, url)
         file_stage = "receipt"
         write_receipt(path, row, {"content_hash": response["content_hash"],
             "bytes_saved": int(response["bytes"]), "http_status": response["status"],
-            "final_url": response["final_url"], "response_content_type": content_type})
+            "final_url": response["final_url"], "response_content_type": content_type,
+            "representation_proof": proof_id})
         file_stage = "replace"
         os.replace(stage, path)
         file_stage = "directory_sync"
@@ -636,6 +659,7 @@ def fetch_retain_streamed(row: sqlite3.Row, config: ProjectConfig, client: HttpC
             "bytes_saved": int(response["bytes"]), "content_hash": response["content_hash"],
             "http_status": response["status"], "final_url": response["final_url"],
             "response_content_type": content_type, "deferred_scan": True,
+            "representation_proof": proof_id,
             "encoding_recovery": response.get("encoding_recovery", ""),
             "replay_retry_variant": retry_variant}
     except OSError as exc:
@@ -649,6 +673,11 @@ def fetch_retain_streamed(row: sqlite3.Row, config: ProjectConfig, client: HttpC
         # invalid partial replay or leak per-capture staging metadata.
         # Preserve the original error (in particular ENOSPC) if cleanup fails.
         failed = sys.exc_info()[0] is not None
+        try:
+            layer_proof.close()
+        except OSError:
+            if not failed:
+                raise
         for artifact in (stage, stage.with_name(stage.name + ".resume.json")):
             try:
                 artifact.unlink(missing_ok=True)
@@ -660,6 +689,11 @@ def fetch_retain_streamed(row: sqlite3.Row, config: ProjectConfig, client: HttpC
 
 
 def _save_payload_evidence(database: sqlite3.Connection, result: dict) -> None:
+    if result.get("representation_proof"):
+        note = record_error(database, "validation", "archived_encoding_proof",
+                            str(result["representation_proof"]),
+                            capture_id=int(result["capture_id"]), retryable=False)
+        database.execute("UPDATE errors SET resolved=1 WHERE id=?", (note,))
     if result.get("encoding_recovery"):
         note = record_error(database, "validation", "encoding_header_recovered",
                             str(result["encoding_recovery"]),
@@ -1091,7 +1125,7 @@ def download_archive(
                                     # Interleave one due retry after each bounded block of
                                     # fresh work. Read only indexed SQLite eligibility; do
                                     # not rebuild the complete acquisition queue or pool.
-                                    if (config.network.persistent_retries and fresh_admitted >= 16
+                                    if (config.network.persistent_retries and fresh_admitted >= 8
                                             and not capture_ids and time.monotonic() >= retry_poll_at):
                                         retry_row = select_due_retry(database, time.time(), persistent=progressive)
                                         fresh_admitted = 0
@@ -1116,7 +1150,7 @@ def download_archive(
                                             fresh_remaining = 0
                                             break
                                         fresh_remaining -= 1
-                                    fresh_admitted += 1
+                                    fresh_admitted += int(row['state'] != 'error')
                                     rows.append(row)
                                 if rows:
                                     ids = [int(row['id']) for row in rows]
@@ -1139,7 +1173,9 @@ def download_archive(
                                                 'identity_replay_unverified','alternate_replay_unverified')
                                         ), '') ELSE '' END AS replay_retry_variant
                                         FROM captures c WHERE c.id IN ("""+fields+""")
-                                        AND c.state IN ('pending','error')""", ids)}
+                                        AND c.state IN ('pending','error')""" + (
+                                            " AND (c.state!='error' OR " + automatic_retry_allowed() + ")"
+                                            if not capture_ids else ""), ids)}
                                     database.executemany("DELETE FROM archive_scout_download_queue WHERE id=?",
                                                         ((cid,) for cid in ids))
                                     if config.network.persistent_retries and not capture_ids:
@@ -1426,10 +1462,11 @@ def download_archive(
                             if retained_after_failure is not None:
                                 clear_retry(database,int(row['id']))
                             else:
-                                record_failure(database, int(row["id"]), category, status, retryable,
-                                               config.network.retry_base_seconds,
-                                               config.network.retry_max_seconds, max_bytes=config.max_file_bytes,
-                                               stage_ready=not progressive)
+                                if record_failure(database, int(row["id"]), category, status, retryable,
+                                                  config.network.retry_base_seconds,
+                                                  config.network.retry_max_seconds, max_bytes=config.max_file_bytes,
+                                                  stage_ready=not progressive):
+                                    held_failures += 1
                             if should_surface_site_issue(category):
                                 record_site_issue(
                                     database,
@@ -1540,7 +1577,7 @@ def download_archive(
         callback(ProgressEvent('download_incomplete' if held_failures > unavailable_failures else 'download_summary',
             f"{unavailable_failures:,} capture(s) confirmed unavailable; recorded in Errors without requiring Resume. "
             f"{held_failures-unavailable_failures:,} other held failure(s) remain unfinished."
-            + size_detail + " Review Errors for the current reason; size-limit and missing-capture outcomes support an explicit selected-error recheck.",
+            + size_detail + " Review Errors for the current reason; size-limit, missing-capture and held representation failures support an explicit selected-error recheck.",
             detail={'held_failures':held_failures,'unavailable_failures':unavailable_failures,
                     'oversized_failures':oversized_failures,'retain_notice':True}))
     if scanner_failures:

@@ -218,7 +218,7 @@ class LiveFixtureTests(Fixture):
         self.assertTrue(any(e.detail.get('oversized_failures')==1 for e in events))
         self.assertEqual(self.db.execute('SELECT COUNT(*) FROM errors WHERE resolved=0').fetchone()[0],0)
 
-    def test_repeated_truncation_stays_retryable_but_the_run_is_bounded(self):
+    def test_repeated_truncation_is_held_after_three_representation_failures(self):
         reset_shared_traffic_state_for_tests()
         body=b'<html><body>needle'+b'x'*2000+b'</body></html>'
         cid=self.seed();url,calls=self.serve(body,short=True)
@@ -230,9 +230,11 @@ class LiveFixtureTests(Fixture):
             result=run_project(self.cfg,'download_only',stop_event=FastStop())
         self.assertEqual(result.status,'incomplete')
         self.assertEqual(len(calls),3)
-        self.assertEqual(self.db.execute('SELECT last_category FROM text_retry_schedule').fetchone()[0],'incomplete_representation')
+        self.assertIsNone(self.db.execute('SELECT last_category FROM text_retry_schedule').fetchone())
         self.assertFalse(list((self.root/'captures').rglob('*.txt')))
-        self.assertTrue(list(_retryable_text_batches(self.cfg,self.db)))
+        self.assertFalse(list(_retryable_text_batches(self.cfg,self.db)))
+        self.assertEqual(self.db.execute('SELECT routing FROM capture_routing WHERE capture_id=?',(cid,)).fetchone()[0],
+                         'failed_nonretryable:representation_hold')
 
 class MediaExplicitSizeTests(Fixture):
     def test_selected_media_size_failure_can_be_rechecked_without_reopening_policy_errors(self):

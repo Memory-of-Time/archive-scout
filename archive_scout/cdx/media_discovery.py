@@ -53,6 +53,16 @@ CREATE TABLE IF NOT EXISTS cursor_history (
     PRIMARY KEY(domain_id,window_start,window_end,digest)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS matches (url TEXT PRIMARY KEY) WITHOUT ROWID;
+-- Separate domain/capture observations preserve historical versions. The URL
+-- table remains a compatibility projection for existing callers and exports.
+CREATE TABLE IF NOT EXISTS capture_matches (
+    domain_id INTEGER NOT NULL REFERENCES domains(id),
+    timestamp TEXT NOT NULL, url TEXT NOT NULL, mime TEXT NOT NULL,
+    status TEXT NOT NULL, digest TEXT NOT NULL, length TEXT NOT NULL,
+    scope_start TEXT NOT NULL, scope_end TEXT NOT NULL,
+    discovery_method TEXT NOT NULL,
+    PRIMARY KEY(domain_id,timestamp,url,digest,mime,status,length)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS progress (
     id INTEGER PRIMARY KEY CHECK (id=1), initialized INTEGER NOT NULL, cooldown_deadline REAL NOT NULL
 );
@@ -83,10 +93,11 @@ def _collect_page(client, config, domain, window, kind):
     )
     if any(URL_CONTROL.search(url) for _, url, *_ in rows):
         raise MalformedCDXResponse("CDX returned a URL containing a control character.")
-    urls = {url for _, url, mime, status, _, _ in rows
+    captures = {(timestamp, url, mime, status, digest, length)
+                for timestamp, url, mime, status, digest, length in rows
             if (status in {"", "-"} or (len(status) == 3 and status.startswith("2") and status.isdigit()))
             and url.lower().startswith(("https://", "http://", "ftp://")) and matches_media(url, mime, kind)}
-    return finished, cursor, adjacent, urls
+    return finished, cursor, adjacent, captures
 
 
 def _queue_next_year(db, domain_id, year, final_year, advance):
@@ -96,7 +107,8 @@ def _queue_next_year(db, domain_id, year, final_year, advance):
 
 
 def _commit_page(db, domain_id, year, final_year, advance, plan, result):
-    finished, cursor, adjacent, urls = result
+    finished, cursor, adjacent, captures = result
+    urls = {row[1] for row in captures}
     window = plan.pending[0]
     with db:
         if cursor is not None:
@@ -115,6 +127,10 @@ def _commit_page(db, domain_id, year, final_year, advance, plan, result):
         before = db.total_changes
         db.executemany("INSERT OR IGNORE INTO matches VALUES (?)", ((url,) for url in urls))
         unique = db.total_changes - before
+        db.executemany("""INSERT OR IGNORE INTO capture_matches
+            (domain_id,timestamp,url,mime,status,digest,length,scope_start,scope_end,discovery_method)
+            VALUES (?,?,?,?,?,?,?,?,?,'cdx_metadata')""",
+            ((domain_id, *row, window.start, window.end) for row in captures))
         if adjacent:
             db.execute("UPDATE domains SET adjacent_rows=adjacent_rows+? WHERE id=?", (adjacent, domain_id))
         if plan.pending:
@@ -229,6 +245,16 @@ def _write_reports(db, paths):
                   complete=total - unfinished, unfinished_domains=unfinished, input_read_to_end=True)
     counts["complete_scope"] = unfinished == 0
     atomic_write_lines(paths["urls"], (url for url, in db.execute("SELECT url FROM matches ORDER BY url")))
+    counts["capture_observations"] = db.execute("SELECT COUNT(*) FROM capture_matches").fetchone()[0]
+    counts["inventory_method"] = "cdx_metadata_classifier"
+    counts["exhaustive_video_coverage_verified"] = False
+    with atomic_text_writer(paths["captures"]) as handle:
+        writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
+        writer.writerow(("domain", "timestamp", "url", "mime", "status", "digest", "length",
+                         "scope_start", "scope_end", "discovery_method"))
+        writer.writerows(db.execute("""SELECT d.domain,m.timestamp,m.url,m.mime,m.status,m.digest,m.length,
+            m.scope_start,m.scope_end,m.discovery_method FROM capture_matches m JOIN domains d ON d.id=m.domain_id
+            ORDER BY m.domain_id,m.timestamp,m.url,m.digest,m.mime,m.status,m.length"""))
     with atomic_text_writer(paths["deferred"]) as handle:
         writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
         writer.writerow(("domain", "state", "year", "reason"))
@@ -264,10 +290,12 @@ def run_media_discovery(domain_file, output_dir, media_kind, from_date="1996", t
             if stop.is_set():
                 raise Stopped
             contents.update(chunk)
-        scope = json.dumps(["domain-media-v1", contents.hexdigest(), media_kind, start, end])
+        # V1 only retained URLs; completed v1 jobs cannot prove capture-level
+        # coverage. Start a distinct v2 inventory without overwriting v1 data.
+        scope = json.dumps(["domain-media-v2", contents.hexdigest(), media_kind, start, end])
         root = Path(output_dir).expanduser().resolve() / hashlib.sha256(scope.encode()).hexdigest()[:20]
         paths = {key: root / name for key, name in (
-            ("urls", "indexed_urls.txt"), ("deferred", "unfinished_domains.tsv"), ("summary", "summary.json"),
+            ("urls", "indexed_urls.txt"), ("captures", "indexed_captures.tsv"), ("deferred", "unfinished_domains.tsv"), ("summary", "summary.json"),
         )}
         with project_lease(root), closing(sqlite3.connect(root / "media_discovery.sqlite3")) as db:
             db.execute("PRAGMA journal_mode=WAL")

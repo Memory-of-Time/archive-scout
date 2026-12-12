@@ -383,6 +383,16 @@ def _decoded_verified_chunks(chunks: Iterable[bytes], headers: dict[str, str],
     """Decode every content coding in reverse order; preserve failure evidence."""
     codings = [value.strip().casefold() for value in
                headers.get('content-encoding', 'identity').split(',')]
+    # A streaming text acquisition can prove a CDX digest at an intermediate
+    # content-decoding boundary. The observer is local to that transfer; media
+    # resumes and other callers retain their existing representation semantics.
+    from ..downloads.representation import active_layer_proof
+    proof = active_layer_proof.get()
+    if proof is not None:
+        if proof.start(codings, _valid_cdx_digest(expected_digest)):
+            chunks = proof.track(chunks, 0)
+        else:
+            proof = None
     prefix = bytearray()
     received = 0
 
@@ -399,19 +409,24 @@ def _decoded_verified_chunks(chunks: Iterable[bytes], headers: dict[str, str],
             raise IncompleteRepresentationError('unsupported HTTP content encoding chain: ' +
                                                 ', '.join(codings)[:200])
         if len(codings) == 1:
-            yield from _decode_single_verified_chunks(raw_chunks(), headers, stop_event,
+            decoded = _decode_single_verified_chunks(raw_chunks(), headers, stop_event,
                                                       expected_digest=expected_digest)
+            yield from (proof.track(decoded, 1) if proof is not None else decoded)
         else:
             decoded = raw_chunks()
-            for coding in reversed(codings):
+            for index, coding in enumerate(reversed(codings), 1):
                 # Inner lengths describe intermediate bytes, not the HTTP wire.
                 decoded = _decode_single_verified_chunks(decoded, {'content-encoding': coding},
                                                          stop_event)
+                if proof is not None:
+                    decoded = proof.track(decoded, index)
             yield from decoded
             advertised = headers.get('content-length', '')
             if advertised.isdigit() and int(advertised) != received:
                 raise IncompleteRepresentationError(
                     f'HTTP Content-Length mismatch: received {received}, expected {advertised}')
+        if proof is not None:
+            proof.complete()
     except Exception as exc:
         if not isinstance(exc, Stopped):
             exc.representation_diagnostic = {

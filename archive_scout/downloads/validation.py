@@ -73,7 +73,7 @@ def matches_replay_time(url, timestamp):
     return bool(match and match[1] == str(timestamp))
 
 
-def check_indexed_body(row, response, *, data=None, path=None):
+def check_indexed_body(row, response, *, data=None, path=None, representation_proof=None, request_url=None):
     """Require comparable CDX SHA-1 proof before publishing a new body.
 
     This is the decoded candidate, independent of the local SHA-256 receipt.
@@ -97,6 +97,9 @@ def check_indexed_body(row, response, *, data=None, path=None):
         actual = base64.b32encode(candidate.digest()).decode("ascii")
     if actual == expected:
         return
+    if (data is None and representation_proof is not None
+            and representation_proof.matches(response, request_url)):
+        return
     error = PayloadDigestMismatch("Retained representation conflicts with the indexed CDX SHA-1")
     error.representation_diagnostic = {
         **response_diagnostic(response["status"], response["headers"], response["final_url"]),
@@ -104,6 +107,8 @@ def check_indexed_body(row, response, *, data=None, path=None):
         "received_sha256": response.get("content_hash") or (hashlib.sha256(data).hexdigest() if data is not None else ""),
         "decoded_bytes_received": len(data) if data is not None else response["bytes"],
     }
+    if representation_proof is not None and representation_proof.observed:
+        error.representation_diagnostic.update(representation_proof.observed)
     raise error
 
 

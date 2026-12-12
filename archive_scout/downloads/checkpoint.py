@@ -51,6 +51,10 @@ def write_receipt(path: Path, row, result: dict) -> None:
         'final_url': str(result.get('final_url') or ''),
         'http_status': int(result.get('http_status') or 200),
     }
+    if result.get('representation_proof'):
+        value['representation_proof'] = str(result['representation_proof'])
+        if not re.fullmatch(r'[0-9a-f]{64}', value['representation_proof']):
+            raise ValueError('invalid representation proof identifier')
     if not re.fullmatch(r'[0-9a-f]{64}', value['content_hash']):
         raise ValueError('validated transfer has no SHA-256 proof')
     destination = receipt_path(path)
@@ -140,7 +144,16 @@ def prove_file(path: Path, row, *, expected_hash=None, expected_size=None,
     actual = base64.b32encode(sha1.digest()).decode('ascii') if cdx else ''
     if cdx and observed_digests is not None:
         observed_digests.update(expected_cdx_digest=cdx, actual_candidate_digest=actual)
+    # A decoded derivative needs the actual retained wire entity and a
+    # reproducible complete decoding chain, not merely a receipt assertion.
     if cdx and actual != cdx:
+        from .representation import verify_retained_proof
+        for receipt in _receipts(receipt_for or path, row):
+            final = receipt.get('final_url')
+            if (digest == receipt['content_hash'] and length == receipt['bytes_saved']
+                    and (not is_archive_replay(final) or matches_replay_time(final, row['timestamp']))
+                    and verify_retained_proof(receipt_for or path, row, receipt, digest, length)):
+                return {**receipt, 'source': 'receipt'}
         return None
     for receipt in _receipts(receipt_for or path, row):
         if digest == receipt['content_hash'] and length == receipt['bytes_saved']:

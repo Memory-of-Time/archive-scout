@@ -435,7 +435,7 @@ def _retryable_text_batches(config, database: sqlite3.Connection, *, batch_size:
     scope = scope_membership_predicate("archive_scout_retry_scopes")
     manual = not automatic and respect_selection and explicit_recheck_requested(config)
     error_predicate = explicit_error_predicate(config) if manual else 'e.retryable=1'
-    latest_decision = ' AND '+(selected_retry_allowed() if manual else automatic_retry_allowed())
+    latest_decision = ' AND '+(selected_retry_allowed(config=config) if manual else automatic_retry_allowed())
     source = 'captures c'
     seek = 'c.id'
     if automatic:

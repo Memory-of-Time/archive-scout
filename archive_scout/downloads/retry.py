@@ -28,7 +28,7 @@ def retry_error_urls(
             ON s.pattern=t.pattern AND s.signature=c.query_signature
             WHERE t.id=c.target_id OR EXISTS(SELECT 1 FROM capture_target_membership m
                 WHERE m.capture_id=c.id AND m.target_id=t.id)))"""]
-    clauses.append(selected_retry_allowed('e.capture_id') if explicit_recheck_requested(config)
+    clauses.append(selected_retry_allowed('e.capture_id', config=config) if explicit_recheck_requested(config)
                    else automatic_retry_allowed('e.capture_id'))
     params: list[object] = []
     if config.retry_error_categories:
