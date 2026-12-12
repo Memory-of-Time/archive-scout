@@ -496,7 +496,9 @@ def recover_transient_text_errors(
 ) -> int:
     """Run fair retry sweeps, then slow automatic recovery for network and service outages.
 
-    Repeated integrity failures retain their original schedule for a later Resume.
+    Return 0 when no automatic retries remain, not when all captures are complete.
+    Representation holds remain unresolved for explicit rechecks; final operation
+    status is determined separately from scoped acquisition gaps.
     """
     # Every selected failure receives a complete fair sweep. Project size and
     # saved eligibility delays must not exhaust a URL's attempts before it runs.
@@ -505,7 +507,10 @@ def recover_transient_text_errors(
     read_failures = ("read_timeout", "response_transfer", "replay_deadline")
     slow_recovery = False
     from .downloads.rate_limit import shared_host_gate
-    from .downloads.schedule import next_due, scheduled_retry_rows
+    from .downloads.schedule import (next_due, scheduled_retry_rows,
+                                     REPRESENTATION_FAILURES, REPRESENTATION_HOLD)
+    representation_categories = tuple(sorted(REPRESENTATION_FAILURES))
+    representation_fields = ','.join('?' for _ in representation_categories)
     host_gate = (shared_host_gate(config.rate_limit_base_pause, config.rate_limit_max_pause)
                  if config.rate_limit_max_wait > 0 else None)
 
@@ -560,10 +565,15 @@ def recover_transient_text_errors(
             slow_recovery = False
         elif attempted:
             budget.attempted()
-            if slow_recovery and database.execute("""SELECT 1 FROM text_retry_schedule
-                WHERE capture_id=? AND last_category IN
-                ('incomplete_representation','payload_digest_mismatch','content_encoding_mismatch')""",
-                (probe[0],)).fetchone():
+            if slow_recovery and database.execute(f"""SELECT 1 WHERE EXISTS (
+                SELECT 1 FROM text_retry_schedule WHERE capture_id=?
+                AND last_category IN ({representation_fields})) OR EXISTS (
+                SELECT 1 FROM capture_routing WHERE capture_id=? AND routing=?)""",
+                (probe[0], *representation_categories, probe[0], REPRESENTATION_HOLD)).fetchone():
+                # A representation failure is not a continuing route outage.
+                # The third failure removes the schedule, but its durable hold
+                # is still evidence that the probe reached representation checks.
+                # Reopen the fair sweep without re-admitting the held identity.
                 slow_recovery = False
                 continue
         earliest = next_due(database, config, respect_selection=respect_selection)

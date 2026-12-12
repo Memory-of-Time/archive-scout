@@ -18,9 +18,10 @@ from archive_scout.database.connection import open_database
 from archive_scout.database.repositories import get_or_create_target, record_error, upsert_capture
 from archive_scout.downloads import downloader
 from archive_scout.downloads.rate_limit import reset_shared_traffic_state_for_tests
-from archive_scout.downloads.schedule import clear_retry, record_failure
+from archive_scout.downloads.schedule import clear_retry, record_failure, REPRESENTATION_HOLD
 from archive_scout.network.transports import HttpxBackend
-from archive_scout.operations import _retryable_text_batches, recover_transient_text_errors
+from archive_scout.operations import (_retryable_text_batches, recover_transient_text_errors,
+                                      remaining_acquisition_gaps)
 
 
 class ReplayAdmissionTests(unittest.TestCase):
@@ -180,6 +181,9 @@ class RetrySweepTests(unittest.TestCase):
                         self.db.execute('UPDATE errors SET resolved=1 WHERE capture_id=?', (cid,))
                         clear_retry(self.db, cid)
                     else:
+                        # Match production: persist the outcome before scheduling it.
+                        record_error(self.db, 'download', 'payload_digest_mismatch', 'fixture',
+                                     capture_id=cid, http_status=200, retryable=True)
                         record_failure(self.db, cid, 'payload_digest_mismatch', 200, True, 1, 1)
                         self.db.execute('UPDATE text_retry_schedule SET next_eligible_at=0 WHERE capture_id=?', (cid,))
 
@@ -187,7 +191,49 @@ class RetrySweepTests(unittest.TestCase):
         with patch.object(stop, 'wait', return_value=False), patch('archive_scout.operations.download_archive', side_effect=retry):
             self.assertEqual(recover_transient_text_errors(self.cfg, self.db, 0, [], stop, None,
                              continuous=True, acquire_only=True), 1)
-        self.assertEqual(calls[:3], [ids, [ids[0]], ids])
+        self.assertEqual(calls, [ids, [ids[0]], ids, ids[:2]])
         self.assertEqual([row[0] for row in self.db.execute("SELECT id FROM captures WHERE state='downloaded'")], [ids[-1]])
+        # The first capture now has three representation failures and is held;
+        # the second still has a scheduled retry. Neither counts as acquired.
         self.assertEqual([row[0] for row in self.db.execute('SELECT capture_id FROM text_retry_schedule ORDER BY capture_id')],
-                         ids[:2])
+                         [ids[1]])
+        self.assertEqual(self.db.execute('SELECT routing FROM capture_routing WHERE capture_id=?',
+                                         (ids[0],)).fetchone()[0], REPRESENTATION_HOLD)
+        self.assertEqual(remaining_acquisition_gaps(self.cfg, self.db), 2)
+
+    def test_recovery_probe_entering_representation_hold_reopens_retry_sweep(self):
+        ids = [self.failure(n) for n in range(2)]
+        ids.append(self.failure(2, 'payload_digest_mismatch'))
+        with self.db:
+            for category in ('payload_digest_mismatch', 'identity_replay_unverified'):
+                record_error(self.db, 'download', category, 'earlier representation failure',
+                             capture_id=ids[0], retryable=True)
+        calls = []
+
+        def retry(*_args, **kwargs):
+            selected = kwargs['capture_ids']
+            calls.append(selected)
+            if len(calls) == 1:
+                return  # initial stalled sweep triggers single-probe recovery
+            with self.db:
+                for cid in selected:
+                    if cid == ids[0]:
+                        record_error(self.db, 'download', 'alternate_replay_unverified', 'fixture',
+                                     capture_id=cid, http_status=200, retryable=True)
+                        self.assertTrue(record_failure(self.db, cid, 'alternate_replay_unverified',
+                                                       200, True, 1, 1))
+                    else:
+                        self.db.execute("UPDATE captures SET state='downloaded' WHERE id=?", (cid,))
+                        self.db.execute('UPDATE errors SET resolved=1 WHERE capture_id=?', (cid,))
+                        clear_retry(self.db, cid)
+
+        stop = threading.Event()
+        with patch.object(stop, 'wait', return_value=False), patch('archive_scout.operations.download_archive', side_effect=retry):
+            self.assertEqual(recover_transient_text_errors(self.cfg, self.db, 0, [], stop, None,
+                             continuous=True, acquire_only=True), 0)
+        self.assertEqual(calls, [ids, [ids[0]], ids[1:]])
+        self.assertEqual(self.db.execute('SELECT routing FROM capture_routing WHERE capture_id=?',
+                                         (ids[0],)).fetchone()[0], REPRESENTATION_HOLD)
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM text_retry_schedule').fetchone()[0], 0)
+        self.assertEqual(remaining_acquisition_gaps(self.cfg, self.db), 1)
+        self.assertEqual(list(_retryable_text_batches(self.cfg, self.db, automatic=True)), [])
