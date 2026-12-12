@@ -143,7 +143,9 @@ def _capture_progress_counts(database, config, capture_ids=None, *, prepared_sco
     """One inventory aggregation per batch, never a history scan per save."""
     if not prepared_scope:
         _populate_download_scopes(database, config)
-    source = "captures c"
+    # Broad scopes benefit from a sequential walk. Keep selected retries
+    # driven by their ID table, independent of the size of the history.
+    source = "captures c NOT INDEXED"
     if capture_ids:
         database.execute("CREATE TEMP TABLE IF NOT EXISTS archive_scout_progress_selection(id INTEGER PRIMARY KEY) WITHOUT ROWID")
         database.execute("DELETE FROM archive_scout_progress_selection")
@@ -729,6 +731,8 @@ def download_archive(
     scan_jobs: list[ScanJob] | None = None,
     acquire_only: bool = False,
     allow_partial_inventory: bool = False,
+    backfill=None,
+    wait_for_service: bool = False,
 ) -> None:
     operation_started = time.monotonic()
     if config.download_scope == "index_only":
@@ -771,7 +775,19 @@ def download_archive(
                 fresh_rows.extend(rows)
                 total = len(rows)
                 break
-    progress_counts = _capture_progress_counts(database, config, capture_ids, prepared_scope=True)
+    window_ready_seconds = time.monotonic() - queue_started
+    if callback and progressive:
+        callback(ProgressEvent("download_prepare", "Counting scoped captures and confirmed unavailable URLs."))
+    database.set_progress_handler(lambda: int(stop_event.is_set()), 10000)
+    try:
+        progress_counts = _capture_progress_counts(database, config, capture_ids, prepared_scope=True)
+    except sqlite3.OperationalError:
+        if stop_event.is_set():
+            raise Stopped
+        raise
+    finally:
+        database.set_progress_handler(None, 0)
+    count_seconds = time.monotonic() - queue_started - window_ready_seconds
     cumulative_total = sum(progress_counts.values())
     retained = sum(progress_counts.get(state, 0) for state in ('downloaded','downloaded_unscanned'))
     excluded = progress_counts.get('skipped', 0)
@@ -791,7 +807,10 @@ def download_archive(
                  "capture_total": cumulative_total, "new_saves": 0},
             ))
         if not acquire_only:
-            from ..scanning.pending import scan_pending_saved
+            from ..scanning.pending import scan_pending_saved, _reconcile_legacy_pending
+            if backfill is not None:
+                backfill(database, database_write_lock)
+            _reconcile_legacy_pending(database, config, stop_event)
             for target in config.targets:
                 scan_pending_saved(database,config.for_target(target),jobs,stop_event,callback)
         return
@@ -865,7 +884,7 @@ def download_archive(
         reconciliation_finished = []
 
         def local_scanner() -> None:
-            from ..scanning.pending import scan_pending_saved
+            from ..scanning.pending import scan_pending_saved, _reconcile_legacy_pending
             from ..database.connection import DATABASE_NAME
             connection = sqlite3.connect(config.output_dir / DATABASE_NAME, timeout=60)
             connection.row_factory = sqlite3.Row
@@ -875,9 +894,12 @@ def download_archive(
                 connection.execute("PRAGMA recursive_triggers=ON")
                 connection.execute("PRAGMA busy_timeout=1500")
                 connection.execute("PRAGMA temp_store=FILE")
-                # One immutable operation scope can serve every scanner wake.
-                # Keep memory bounded for very large multi-target selections.
-                single_scope = config.for_target(config.targets[0]) if len(config.targets) == 1 else None
+                # Reuse common small selections without caching an unbounded inventory.
+                scope_for = lru_cache(maxsize=16)(config.for_target)
+                if needs_reconciliation:
+                    _reconcile_legacy_pending(connection, config, stop_event, database_write_lock)
+                    reconciliation_finished.append(True)
+                backfill_pending = backfill is not None
                 while not stop_event.is_set():
                     scanner_wakeup.wait(2.0)
                     scanner_wakeup.clear()
@@ -886,12 +908,13 @@ def download_archive(
                             break
                         # Bounded per-document bytes and CPU-side worker count;
                         # do not multiply network worker thread count here.
-                        scan_pending_saved(connection, single_scope or config.for_target(target), jobs,
+                        scan_pending_saved(connection, scope_for(target), jobs,
                             stop_event, callback, workers=max(1, min(4, (os.cpu_count() or 2)//2)),
                             write_lock=database_write_lock,
-                            reconcile_legacy=needs_reconciliation and not reconciliation_finished)
-                    if needs_reconciliation and not stop_event.is_set():
-                        reconciliation_finished[:] = [True]
+                            reconcile_legacy=False)
+                    if backfill_pending and not stop_event.is_set():
+                        backfill(connection, database_write_lock)
+                        backfill_pending = False
                     if scanner_finish.is_set():
                         break
             except Stopped:
@@ -971,7 +994,10 @@ def download_archive(
 
             def dispatch_capacity():
                 if streamed:
-                    return transport.dispatch_slots(client.host_gate.dispatch_slots(max_inflight))
+                    # Start a persistent pass with one real capture. Keep all
+                    # other identities pending until the first outcome.
+                    limit = 1 if wait_for_service and not completed else max_inflight
+                    return transport.dispatch_slots(client.host_gate.dispatch_slots(limit))
                 return max_inflight
 
             def batch_metrics() -> dict:
@@ -995,6 +1021,8 @@ def download_archive(
                     'completed_waiting_owner': sum(f.done() for f in futures),
                     'scanner_active': scanner_thread is not None and scanner_thread.is_alive(),
                     'queue_preparation_seconds': queue_preparation_seconds,
+                    'queue_window_seconds': window_ready_seconds,
+                    'progress_count_seconds': count_seconds,
                     'initial_queue_size': initial_queue_size,
                     'active_replay_budget_seconds': turn_seconds if streamed else None,
                     'shared_dispatch_wait_seconds': dispatch_wait_seconds + (
@@ -1153,7 +1181,8 @@ def download_archive(
                     raise Stopped
                 if (streamed and not dispatch_suspended and config.rate_limit_max_wait > 0
                         and (fresh_remaining or parked)
-                        and client.host_gate.remaining() > config.rate_limit_max_wait):
+                        and client.host_gate.remaining() > config.rate_limit_max_wait
+                        and not (wait_for_service and client.host_gate.snapshot()["reason"] == "HTTP 429")):
                     dispatch_suspended = True
                     if callback:
                         callback(ProgressEvent("download_incomplete",
@@ -1170,7 +1199,10 @@ def download_archive(
                         continue
                     if idle_wait_started is None:
                         idle_wait_started = time.monotonic()
-                    if stop_event.wait(0.25):
+                    # There is no network work to poll during a long embargo.
+                    # The local scan supervisor and Stop remain independent.
+                    pause = client.host_gate.remaining() if streamed else 0.0
+                    if stop_event.wait(min(5.0, pause) if pause > 0 else 0.25):
                         raise Stopped
                     done = set()
                 else:
@@ -1302,13 +1334,15 @@ def download_archive(
                                 capture_id=int(row["id"]), http_status=getattr(exc,"status",429), retryable=True)
                             record_failure(database, int(row["id"]), category,
                                 getattr(exc,"status",429), True,
-                                max(config.network.retry_base_seconds, float(getattr(exc,"waited",0) or 0)),
+                                # The host delay is already an absolute lower bound.
+                                # Exponentiating it again stalls a repeatedly rejected tail URL.
+                                config.network.retry_base_seconds,
                                 config.network.retry_max_seconds,
                                 not_before=time.time()+float(getattr(exc, "waited", 0) or 0), stage_ready=not progressive)
                         if callback:
                             callback(ProgressEvent("rate_limit",
-                                "Wayback request turn reached its rate-limit wait budget; "
-                                "capture remains scheduled for automatic retry. Local scanning continues."))
+                                f"HTTP {exc.status}. Shared pause {client.host_gate.remaining():.1f}s. "
+                                "Capture checkpointed. Local scanning continues."))
                     except Stopped:
                         with database_write_lock, database:
                             database.execute("UPDATE captures SET state='pending',updated_at=? WHERE id=?", (utc_now(), row["id"]))

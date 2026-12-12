@@ -10,11 +10,14 @@ UNAVAILABLE_CATEGORIES = frozenset({'missing_capture', 'wayback_excluded', 'robo
 
 
 def text_unavailable(alias='c'):
+    # Each probe is for one capture. The broad unresolved-status index can
+    # rescan tens of thousands of unrelated errors for every missing URL.
     return f"""({alias}.state='error' AND EXISTS (
         SELECT 1 FROM capture_routing outcome WHERE outcome.capture_id={alias}.id
         AND outcome.routing IN ('failed_nonretryable:missing_capture',
             'failed_nonretryable:wayback_excluded','failed_nonretryable:robots_blocked')
-        AND EXISTS (SELECT 1 FROM errors evidence WHERE evidence.capture_id={alias}.id
+        AND EXISTS (SELECT 1 FROM errors evidence INDEXED BY errors_capture_lookup_idx
+            WHERE evidence.capture_id={alias}.id
             AND evidence.operation='download' AND evidence.retryable=0
             AND evidence.resolved=0 AND evidence.ignored=0
             AND outcome.routing='failed_nonretryable:'||evidence.category)))"""

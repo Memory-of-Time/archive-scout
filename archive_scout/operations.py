@@ -342,7 +342,7 @@ def prepare_scan_jobs(
 
 def scan_prior_documents_once(database: sqlite3.Connection, jobs: list[ScanJob],
                               config: ProjectConfig, stop_event: threading.Event,
-                              callback: Callable[[ProgressEvent], None] | None) -> None:
+                              callback: Callable[[ProgressEvent], None] | None, *, write_lock=None) -> None:
     """Backfill only unscored saved bodies, with durable per-document coverage.
 
     Scores of zero still produce a document_matches row. A crash or failed
@@ -355,7 +355,7 @@ def scan_prior_documents_once(database: sqlite3.Connection, jobs: list[ScanJob],
         return
     rescan_keyword_sets(database, jobs, stop_event, callback,
                         workers=config.workers, missing_only=True,
-                        scope_config=config,
+                        scope_config=config, write_lock=write_lock,
                         empty_message="Existing-document check complete: no outstanding saved-body scans; continuing with this operation.")
 
 
@@ -520,6 +520,15 @@ def recover_transient_text_errors(
         if stop_event.is_set():
             raise Stopped
         if host_gate is not None and host_gate.remaining() > config.rate_limit_max_wait:
+            if continuous and config.network.persistent_retries and host_gate.snapshot()["reason"] == "HTTP 429":
+                if next_due(database, config, respect_selection=respect_selection) is None:
+                    return 0
+                emit(callback, ProgressEvent("download_retry",
+                    f"Waiting for the server restriction to expire ({host_gate.remaining():.0f}s). "
+                    "Recovery will resume automatically."))
+                if stop_event.wait(min(60.0, host_gate.remaining())):
+                    raise Stopped
+                continue
             emit(callback, ProgressEvent("download_incomplete",
                 "Server cooldown exceeds the configured wait limit. Text retry checkpoints were retained.",
                 detail={"retain_notice": True}))
@@ -539,7 +548,8 @@ def recover_transient_text_errors(
                 if slow_recovery else f"Recovering {len(ids):,} transient text failures (fair retry sweep)"))
             download_archive(config, database, scan_run_id, stop_event, callback,
                              states=("error",), capture_ids=ids, scan_jobs=jobs,
-                             acquire_only=acquire_only, allow_partial_inventory=True)
+                             acquire_only=acquire_only, allow_partial_inventory=True,
+                             wait_for_service=continuous and config.network.persistent_retries)
             placeholders = ','.join('?' for _ in ids)
             progress = ("state IN ('downloaded','downloaded_unscanned')" if slow_recovery else
                         "state NOT IN ('pending','downloading','error')")
@@ -567,6 +577,10 @@ def recover_transient_text_errors(
             for target in config.targets:
                 scan_pending_saved(database, config.for_target(target), jobs,
                                    stop_event, callback, workers=config.workers)
+        # A single rejected final identity may leave no unstarted rows.
+        # Wait outside its request turn rather than ending persistent recovery.
+        if host_gate is not None and host_gate.remaining() > config.rate_limit_max_wait:
+            continue
         budget.waiting()
         requested = max(0.05, earliest - time.time()) if earliest is not None else config.network.retry_base_seconds
         if slow_recovery or budget.exhausted or requested > budget.wait_seconds(requested):
@@ -904,6 +918,7 @@ def _run_project(config, mode, stop_event, callback, resumed_request, error_run)
                                       target=target, respect_selection=retry_resume,
                                       incremental=mode != 'rescan')
 
+        backfill = None
         # Scanning retained bodies is local work and must not wait for CDX.
         # On a Resume with an unreachable indexing endpoint, every previously
         # saved capture can still be recovered and scored before the outage.
@@ -911,12 +926,20 @@ def _run_project(config, mode, stop_event, callback, resumed_request, error_run)
             "SELECT 1 FROM captures WHERE state IN ('downloaded','downloaded_unscanned') LIMIT 1"
         ).fetchone():
             jobs = prepare_scan_jobs(database, config, mode)
-            emit(callback, ProgressEvent("resume_local", "Checking saved files for outstanding local scans."))
-            scan_prior_documents_once(database, jobs, config, stop_event, callback)
-            from .scanning.pending import scan_pending_saved
-            for target in config.targets:
-                scan_pending_saved(database, config.for_target(target), jobs,
-                                   stop_event, callback, workers=config.workers)
+            if not text_coverage_gaps(database, config):
+                # An initialized inventory can start acquisition immediately.
+                # The downloader joins this scanner before retry/finalization.
+                def backfill(connection, lock):
+                    emit(callback, ProgressEvent("resume_local", "Checking saved files alongside acquisition."))
+                    scan_prior_documents_once(connection, jobs, config, stop_event, callback, write_lock=lock)
+            else:
+                emit(callback, ProgressEvent("resume_local", "Checking saved files for outstanding local scans."))
+                scan_prior_documents_once(database, jobs, config, stop_event, callback)
+                from .scanning.pending import scan_pending_saved, _reconcile_legacy_pending
+                _reconcile_legacy_pending(database, config, stop_event)
+                for target in config.targets:
+                    scan_pending_saved(database, config.for_target(target), jobs,
+                                       stop_event, callback, workers=config.workers)
 
         index_deferred = False
         if mode in {"all", "external_media_after_scan", "resume", "download_only", "download", "retry_errors", "retry_download_errors"}:
@@ -933,7 +956,8 @@ def _run_project(config, mode, stop_event, callback, resumed_request, error_run)
         if mode in {"download_only", "retry_download_errors"}:
             if mode == "download_only":
                 download_archive(config, database, 0, stop_event, callback,
-                                 states=("pending", "error"), acquire_only=True, allow_partial_inventory=True)
+                                 states=("pending", "error"), acquire_only=True, allow_partial_inventory=True,
+                                 wait_for_service=config.network.persistent_retries)
                 recover_transient_text_errors(config, database, 0, [], stop_event,
                                               callback, continuous=True, acquire_only=True)
             else:
@@ -980,10 +1004,11 @@ def _run_project(config, mode, stop_event, callback, resumed_request, error_run)
             if mode in {"all", "download", "resume", "external_media_after_scan"}:
                 scan_prior_documents_once(database, jobs, config, stop_event, callback)
         primary_run_id = jobs[0].scan_run_id
-        if mode in {"all", "external_media_after_scan"}:
-            download_archive(config, database, primary_run_id, stop_event, callback, states=("pending", "error"), scan_jobs=jobs, allow_partial_inventory=True)
-        elif mode in {"download", "resume"}:
-            download_archive(config, database, primary_run_id, stop_event, callback, states=("pending", "error"), scan_jobs=jobs, allow_partial_inventory=True)
+        if mode in {"all", "external_media_after_scan", "download", "resume"}:
+            download_archive(config, database, primary_run_id, stop_event, callback,
+                             states=("pending", "error"), scan_jobs=jobs,
+                             allow_partial_inventory=True, backfill=backfill,
+                             wait_for_service=config.network.persistent_retries)
         elif mode == "rescan":
             # Existing document rows and saved-but-unscanned bodies are both
             # part of the searchable inventory.  Scanning documents first

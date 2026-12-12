@@ -106,51 +106,48 @@ def mark_reconciled(database, config):
 
 def _reconcile_legacy_pending(database: sqlite3.Connection, config, stop_event=None, write_lock=None) -> None:
     """Bounded legacy migration; new saves already use the indexed pending state."""
-    _reconciliation_table(database)
-    for target in config.targets:
-        scoped = config.for_target(target)
-        key = _reconciliation_keys(scoped)[0]
-        if database.execute("SELECT 1 FROM scout_scan_reconciled WHERE signature=? AND pattern=?", key).fetchone():
-            continue
-        last_id = 0
-        while True:
+    from ..database.scope import prepare_saved_scope, saved_scope_predicate
+    if reconciliation_done(database, config):
+        return
+    # One ID walk for the entire selection. Existing per-target keys still
+    # distinguish date ranges, signatures and overlapping memberships.
+    prepare_saved_scope(database, config)
+    database.commit()
+    scope = saved_scope_predicate()
+    last_id = 0
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            raise Stopped
+        # Walk row IDs once and materialize only actual legacy gaps. A
+        # signature/timestamp index would sort the whole history per page.
+        if stop_event is not None:
+            database.set_progress_handler(lambda: int(stop_event.is_set()), 10000)
+        try:
+            rows = database.execute(f"""SELECT c.id FROM captures c NOT INDEXED
+                WHERE c.id>? AND c.state='downloaded'
+                AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.capture_id=c.id)
+                AND {scope} ORDER BY c.id LIMIT 500""", (last_id,)).fetchall()
+        except sqlite3.OperationalError:
             if stop_event is not None and stop_event.is_set():
                 raise Stopped
-            # Walk row IDs once and materialize only actual legacy gaps. A
-            # signature/timestamp index would sort the whole history per page.
+            raise
+        finally:
             if stop_event is not None:
-                database.set_progress_handler(lambda: int(stop_event.is_set()), 10000)
-            try:
-                rows = database.execute("""SELECT c.id FROM captures c NOT INDEXED
-                    WHERE c.id>? AND c.state='downloaded' AND c.query_signature=?
-                    AND c.timestamp BETWEEN ? AND ?
-                    AND EXISTS(SELECT 1 FROM targets t WHERE t.pattern=? AND
-                        (t.id=c.target_id OR EXISTS(SELECT 1 FROM capture_target_membership m
-                            WHERE m.capture_id=c.id AND m.target_id=t.id)))
-                    AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.capture_id=c.id)
-                    ORDER BY c.id LIMIT 500""",
-                    (last_id, cdx_query_signature(scoped), scoped.from_date, scoped.to_date, target)).fetchall()
-            except sqlite3.OperationalError:
-                if stop_event is not None and stop_event.is_set():
-                    raise Stopped
-                raise
-            finally:
-                if stop_event is not None:
-                    database.set_progress_handler(None, 0)
-            if not rows:
-                break
-            if stop_event is not None and stop_event.is_set():
-                raise Stopped
-            with (write_lock if write_lock is not None else nullcontext()), database:
-                database.executemany("""UPDATE captures SET state='downloaded_unscanned',updated_at=?
-                    WHERE id=? AND state='downloaded'
-                    AND NOT EXISTS(SELECT 1 FROM documents d WHERE d.capture_id=captures.id)""",
-                    ((utc_now(), int(row[0])) for row in rows))
-            last_id = int(rows[-1][0])
+                database.set_progress_handler(None, 0)
+        if not rows:
+            break
         if stop_event is not None and stop_event.is_set():
             raise Stopped
         with (write_lock if write_lock is not None else nullcontext()), database:
-            database.execute("INSERT OR IGNORE INTO scout_scan_reconciled VALUES(?,?)", key)
+            database.executemany("""UPDATE captures SET state='downloaded_unscanned',updated_at=?
+                WHERE id=? AND state='downloaded'
+                AND NOT EXISTS(SELECT 1 FROM documents d WHERE d.capture_id=captures.id)""",
+                ((utc_now(), int(row[0])) for row in rows))
+        last_id = int(rows[-1][0])
+    if stop_event is not None and stop_event.is_set():
+        raise Stopped
+    with write_lock if write_lock is not None else nullcontext():
+        mark_reconciled(database, config)
 
 
 def _pending_rows(database: sqlite3.Connection, config) -> Iterator[dict]:

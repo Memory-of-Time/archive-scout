@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+from contextlib import nullcontext
 import json
 import hashlib
 import os
@@ -138,6 +139,7 @@ def rescan_keyword_sets(
     empty_message: str = "No saved documents to rescan.",
     scope_config=None,
     extract_domains: bool = False,
+    write_lock=None,
 ) -> None:
     if not jobs or any(not job.patterns for job in jobs):
         raise ValueError("at least one keyword rule is required in every selected keyword set")
@@ -196,12 +198,23 @@ def rescan_keyword_sets(
             "EXISTS (SELECT 1 FROM archive_scout_document_selection s WHERE s.id=d.id)"
         )
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-    total = int(
-        database.execute(
+    # Release TEMP-table setup before the long historical read. A WAL
+    # snapshot from before an acquisition commit cannot be upgraded safely.
+    if write_lock is not None:
+        database.commit()
+        database.set_progress_handler(lambda: int(stop_event.is_set()), 10000)
+    try:
+        total = int(database.execute(
             "SELECT COUNT(*) FROM documents d JOIN captures c ON c.id=d.capture_id" + where,
             params,
-        ).fetchone()[0]
-    )
+        ).fetchone()[0])
+    except sqlite3.OperationalError:
+        if stop_event.is_set():
+            raise Stopped
+        raise
+    finally:
+        if write_lock is not None:
+            database.set_progress_handler(None, 0)
     if not total:
         if callback:
             callback(ProgressEvent("rescan", empty_message, 0, 0))
@@ -272,7 +285,7 @@ def rescan_keyword_sets(
 
             # SQLite remains owned by this thread. Every completed worker group is
             # persisted in one transaction instead of one transaction per file.
-            with database:
+            with (write_lock if write_lock is not None else nullcontext()), database:
                 for result in results:
                     row = result["row"]
                     assert isinstance(row, dict)

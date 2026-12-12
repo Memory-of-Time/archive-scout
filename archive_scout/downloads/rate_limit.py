@@ -8,9 +8,11 @@ from dataclasses import dataclass
 
 
 _shared_rate_lock = threading.Lock()
+_store_path = None
 _shared_rate_states: dict[str, tuple[threading.Condition, list[float]]] = {}
 _shared_host_gates: dict[str, "SharedHostGate"] = {}
 
+from .cooldown import CooldownStore
 from ..events import Stopped
 from ..network.replay_turn import replay_timeout
 
@@ -93,6 +95,7 @@ class SharedHostGate:
         max_pause: float = 5.0,
         coalesce_seconds: float = 2.0,
         decay_seconds: float = 300.0,
+        *, store: CooldownStore | None = None,
     ) -> None:
         self.base_pause = max(1.0, float(base_pause))
         self.max_pause = max(self.base_pause, float(max_pause))
@@ -110,6 +113,38 @@ class SharedHostGate:
         self.connection_failures: dict[str, float] = {}
         self.replay_unavailable: dict[str, float] = {}
         self.last_reachable = time.monotonic()
+        self.store = store
+        self._saved = None
+        self._lease = 0
+        self._ramp = None
+        self._refresh()
+
+    def _refresh(self):
+        """Import a changed host deadline without moving a running monotonic timer."""
+        if self.store is None:
+            return
+        state = self.store.read()
+        if state == self._saved:
+            return
+        old = self._saved
+        self._saved = state
+        until, level, lease, reason, recovered = state
+        if until:
+            self.generation += 1
+            self._lease = 0
+            self.probe_inflight = False
+            self.probe_required = True
+            self.reason = reason
+            self.incidents = level
+            self.blocked_until = time.monotonic() + max(0, max(until, lease) - time.time())
+        elif old and old[0]:
+            self.generation += 1
+            self.probe_inflight = self.probe_required = False
+            self._lease = 0
+            self.reason = ""
+            self.blocked_until = 0
+        if recovered and time.time() - recovered < 60:
+            self._ramp = 1
 
     def connection_success(self) -> None:
         with self.condition:
@@ -139,6 +174,10 @@ class SharedHostGate:
         with self.condition:
             if permit.generation == self.generation:
                 self.replay_unavailable.clear()
+                if self._ramp is not None and not permit.probe:
+                    self._ramp += 1
+                    if self._ramp >= 100:
+                        self._ramp = None
 
     def replay_service_unavailable(self, permit: HostPermit, url: str) -> float:
         """Escalate clustered bare 503s only when distinct captures fail together."""
@@ -155,9 +194,12 @@ class SharedHostGate:
             return self.pause_for_rate_limit(reason="HTTP 503 across replay requests")
 
     def snapshot(self) -> dict[str, object]:
-        """Cheap in-memory stall diagnostics; called only during a stall."""
+        """Include the latest shared cooldown in stall diagnostics."""
         with self.condition:
+            self._refresh()
             return {"waiting_workers": self.waiting_workers,
+                    "throttle_level": self.incidents,
+                    "recovery_successes": self._ramp,
                     "recovery_probe": self.probe_inflight,
                     "probe_required": self.probe_required,
                     "remaining_pause": max(0.0, self.blocked_until-time.monotonic()),
@@ -165,9 +207,16 @@ class SharedHostGate:
 
     def dispatch_slots(self, slots: int) -> int:
         with self.condition:
+            self._refresh()
             if self.blocked_until > time.monotonic() or self.probe_inflight:
                 return 0
-            return min(slots, 1) if self.probe_required else slots
+            if self.probe_required:
+                return min(slots, 1)
+            # Gradually restore text concurrency after a throttle. The user's
+            # fixed physical request spacing remains a hard minimum.
+            if self._ramp is not None:
+                return min(slots, 1 + self._ramp // 4)
+            return slots
 
     def acquire_request(self, stop_event: threading.Event, *, deadline: float | None = None,
                         wait: bool = True) -> HostPermit | None:
@@ -175,6 +224,7 @@ class SharedHostGate:
             with self.condition:
                 if stop_event.is_set():
                     raise Stopped
+                self._refresh()
                 now = time.monotonic()
                 remaining = self.blocked_until - now
                 if not wait and (remaining > 0 or self.probe_inflight):
@@ -193,6 +243,15 @@ class SharedHostGate:
                     continue
                 if self.probe_required:
                     if not self.probe_inflight:
+                        if self.store is not None and self._saved[0]:
+                            self._lease = self.store.claim(time.time(), self._saved[0])
+                            if not self._lease:
+                                self._refresh()
+                                if not wait:
+                                    return None
+                                self.condition.wait(timeout=0.1)
+                                continue
+                            self._saved = (*self._saved[:2], self._lease, *self._saved[3:])
                         self.probe_inflight = True
                         return HostPermit(self.generation, True)
                     self.waiting_workers += 1
@@ -205,6 +264,7 @@ class SharedHostGate:
 
     def permit_is_current(self, permit: HostPermit) -> bool:
         with self.condition:
+            self._refresh()
             if permit.generation != self.generation:
                 return (permit.probe and self.generation == permit.generation + 1
                         and not self.probe_required and self.blocked_until <= time.monotonic())
@@ -221,6 +281,10 @@ class SharedHostGate:
             if permit.generation != self.generation:
                 return
             self.probe_inflight = False
+            if self._lease:
+                self.store.finish(self._lease, recovered, time.time())
+                self._refresh()
+                return
             if recovered:
                 self.probe_required = False
                 self.blocked_until = 0.0
@@ -235,6 +299,7 @@ class SharedHostGate:
             with self.condition:
                 if stop_event.is_set():
                     raise Stopped
+                self._refresh()
                 remaining = self.blocked_until - time.monotonic()
                 if remaining <= 0:
                     return
@@ -247,6 +312,12 @@ class SharedHostGate:
     ) -> float:
         now = time.monotonic()
         with self.condition:
+            if self.store is not None and reason in {
+                    "HTTP 429", "HTTP 503", "HTTP 503 across replay requests"}:
+                self.store.pause(time.time(), retry_after, reason, self.base_pause, self.max_pause)
+                self._refresh()
+                self.condition.notify_all()
+                return max(0.0, self.blocked_until - now)
             new_incident = now - self.last_signal > self.coalesce_seconds
             if now - self.last_signal > self.decay_seconds:
                 self.incidents = 0
@@ -270,6 +341,7 @@ class SharedHostGate:
 
     def remaining(self) -> float:
         with self.condition:
+            self._refresh()
             return max(0.0, self.blocked_until - time.monotonic())
 
     def configure(self, base_pause: float, max_pause: float) -> None:
@@ -291,7 +363,8 @@ def shared_host_gate(
     with _shared_rate_lock:
         gate = _shared_host_gates.get(normalized)
         if gate is None:
-            gate = SharedHostGate(base_pause, max_pause)
+            store = CooldownStore(_store_path) if normalized == "web.archive.org" else None
+            gate = SharedHostGate(base_pause, max_pause, store=store)
             _shared_host_gates[normalized] = gate
         else:
             gate.configure(base_pause, max_pause)
@@ -300,6 +373,12 @@ def shared_host_gate(
 
 def reset_shared_traffic_state_for_tests() -> None:
     """Test-only reset for process-wide coordinator state."""
+    global _store_path
     with _shared_rate_lock:
+        # Never erase the user's durable restriction when resetting fixtures.
+        _store_path = ":memory:"
+        for gate in _shared_host_gates.values():
+            if gate.store is not None:
+                gate.store.close()
         _shared_rate_states.clear()
         _shared_host_gates.clear()

@@ -30,6 +30,7 @@ def build_fingerprint():
     found = False
     for name in ('downloads/downloader.py', 'downloads/diagnostics.py', 'downloads/watchdog.py', 'downloads/schedule.py',
                  'downloads/validation.py', 'downloads/outcomes.py', 'downloads/redirects.py',
+                 'downloads/rate_limit.py', 'downloads/cooldown.py', 'scanning/rescanner.py',
                  'network/transports.py', 'network/replay_turn.py',
                  'cdx/client.py', 'database/dashboard.py', 'database/schema.py', 'ui/dashboard.py',
                  'cdx/indexer.py', 'cdx/status.py', 'cdx/media_discovery.py', 'cdx/media_formats.py',
