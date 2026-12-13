@@ -272,8 +272,14 @@ def is_transport_connection_refused(exc: BaseException) -> bool:
                 or getattr(error, 'winerror', None) == 10061):
             return True
         if isinstance(error, (httpx.ConnectError, urllib3.exceptions.NewConnectionError)):
-            if re.search(r'\bconnection refused\b|\bwinerror\s+10061\b|\berrno\s+111\b',
-                         str(error).casefold()):
+            # HTTP libraries may preserve only the native errno in the
+            # message, not the original OSError or its (localized) strerror.
+            # ECONNREFUSED is 111 on Linux, 61 on macOS and platform-specific
+            # elsewhere; do not interpret Linux's errno on every platform.
+            message = str(error).casefold()
+            if re.search(r'\bconnection refused\b|\bwinerror\s+10061\b', message):
+                return True
+            if re.search(rf'\berrno\s+(?:{errno.ECONNREFUSED}|10061)\b', message):
                 return True
         if isinstance(error, CurlTransportError) and error.curl_code == 7:
             if re.search(r'\bconnection refused\b', str(error).casefold()):

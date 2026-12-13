@@ -34,8 +34,8 @@ from archive_scout.network.transports import (
 
 
 class RefusalEvidenceTests(unittest.TestCase):
-    def transport(self):
-        transport = ResilientTransport(pool_size=4, connect_timeout=1, read_timeout=2,
+    def transport(self, connect_timeout=1):
+        transport = ResilientTransport(pool_size=4, connect_timeout=connect_timeout, read_timeout=2,
                                        mode='httpx', trust_env=False)
         self.addCleanup(transport.close)
         transport.backends['alternate'] = Mock()
@@ -63,6 +63,19 @@ class RefusalEvidenceTests(unittest.TestCase):
         responded = ConnectionRefusedError(errno.ECONNREFUSED, 'refused')
         responded.response_started = True
         self.assertFalse(is_transport_connection_refused(responded))
+
+    def test_numeric_only_refusal_uses_native_errno(self):
+        # Simulate native errno values even on a single-platform test runner.
+        # A wrapped error can lose both the original exception and strerror.
+        for native in (111, 61, 10061):
+            with self.subTest(native=native), patch.object(errno, 'ECONNREFUSED', native):
+                for error in (httpx.ConnectError(f'[Errno {native}] Connect call failed'),
+                              urllib3.exceptions.NewConnectionError(None, f'[Errno {native}] setup failed')):
+                    self.assertTrue(is_transport_connection_refused(error), repr(error))
+                self.assertFalse(is_transport_connection_refused(httpx.ConnectError('[Errno 54] reset')))
+                self.assertFalse(is_transport_connection_refused(httpx.ConnectTimeout(f'[Errno {native}] timeout')))
+                if native != 111:
+                    self.assertFalse(is_transport_connection_refused(httpx.ConnectError('[Errno 111] unknown setup error')))
 
     def test_request_and_download_use_one_backend_for_explicit_refusal(self):
         for method in ('request', 'download'):
@@ -125,20 +138,25 @@ class RefusalEvidenceTests(unittest.TestCase):
             replay_turn.reset(token)
 
     def test_real_refused_loopback_dial_has_no_response_and_is_refundable(self):
-        transport = self.transport()
-        # A bound, non-listening socket reserves the port without accepting TCP.
-        with socket.socket() as unused:
+        # Closing the listener creates a genuinely closed local TCP port.
+        # A bound but non-listening socket has platform-dependent behavior;
+        # allow Windows enough time to return its actual refusal, not timeout.
+        transport = self.transport(connect_timeout=10)
+        transport.backends['alternate'].request.side_effect = AssertionError('unexpected refusal fallback')
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as unused:
             unused.bind(('127.0.0.1', 0))
+            unused.listen(1)
             url = f'http://127.0.0.1:{unused.getsockname()[1]}/'
-            token = replay_turn.set(ReplayTurn(20))
-            try:
-                with self.assertRaises(TransportExhaustedError) as caught:
-                    transport.request(url, {}, 1024, threading.Event())
-                self.assertTrue(caught.exception.proven_no_request_sent)
-                self.assertEqual(transport.snapshot()['physical_request_calls'], 1)
-                transport.backends['alternate'].request.assert_not_called()
-            finally:
-                replay_turn.reset(token)
+        token = replay_turn.set(ReplayTurn(20))
+        try:
+            with self.assertRaises(TransportExhaustedError) as caught:
+                transport.request(url, {}, 1024, threading.Event())
+            self.assertTrue(caught.exception.proven_no_request_sent, str(caught.exception))
+            self.assertEqual(transport.snapshot()['physical_request_calls'], 1)
+            self.assertEqual(transport.snapshot()['response_headers_received'], {})
+            transport.backends['alternate'].request.assert_not_called()
+        finally:
+            replay_turn.reset(token)
 
     def test_host_embargo_still_prevents_a_refusal_retry_start(self):
         transport = self.transport()

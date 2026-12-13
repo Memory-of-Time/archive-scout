@@ -230,15 +230,18 @@ class OwnerPauseRecoveryTests(unittest.TestCase):
             [call(power.ES_CONTINUOUS | power.ES_SYSTEM_REQUIRED), call(power.ES_CONTINUOUS)])
 
     def test_real_refused_connect_refunds_attempt_but_keeps_retry_evidence(self):
-        # A bound, non-listening local port refuses TCP without a server that
-        # accepts then resets; the latter is not proof of an unsent request.
-        sock = self.enterContext(socket.socket())
-        sock.bind(('127.0.0.1', 0))
+        # Use a closed listener rather than an open, bound/non-listening
+        # socket, whose connect behavior differs across operating systems.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(('127.0.0.1', 0))
+            sock.listen(1)
+            port = sock.getsockname()[1]
         self.enterContext(patch.object(downloader, 'replay_url',
-            return_value=f'http://127.0.0.1:{sock.getsockname()[1]}/page'))
+            return_value=f'http://127.0.0.1:{port}/page'))
         self.run_download()
+        errors = [tuple(row) for row in self.db.execute('SELECT category,message FROM errors')]
         self.assertEqual(tuple(self.db.execute('SELECT state,download_attempts FROM captures').fetchone()),
-                         ('error', 0))
+                         ('error', 0), repr(errors))
         self.assertEqual(self.db.execute('SELECT COUNT(*) FROM errors WHERE resolved=0').fetchone()[0], 1)
         self.assertEqual(self.db.execute('SELECT failure_count FROM text_retry_schedule').fetchone()[0], 1)
         self.assertEqual(self.db.execute('SELECT COUNT(*) FROM capture_payload_evidence').fetchone()[0], 0)
