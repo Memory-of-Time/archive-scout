@@ -16,6 +16,7 @@ import urllib.parse
 from contextvars import copy_context
 from pathlib import Path
 from typing import Callable, Iterator
+from uuid import uuid4
 
 from ..cdx.client import HttpClient, PermanentRequestError, RateLimitDeferred
 from ..cdx.parameters import cdx_query_signature, index_scopes
@@ -41,9 +42,10 @@ from .schedule import record_failure, clear_retry, prepare_retry_queue, select_d
 from .representation import LayerProof
 from .checkpoint import prove_file, write_receipt, discard_receipt, sync_directory
 from .diagnostics import AcquisitionDiagnostics
+from .power import SystemAwakeRequest
 from .redirects import make_replay_redirect_validator
 from .outcomes import text_unavailable
-from ..network.replay_turn import ReplayDispatchDeferred, ReplayTurn, replay_turn
+from ..network.replay_turn import ReplayDispatchDeferred, ReplayPauseInterrupted, ReplayTurn, replay_turn
 from ..network.transports import RedirectPolicyError, ResilientTransport, _valid_cdx_digest
 
 
@@ -995,15 +997,27 @@ def download_archive(
         transport.replay_route_recovery = config.network.persistent_retries
 
     def measured_fetch(row):
+        turn = None
         try:
             if streamed:
-                token = replay_turn.set(ReplayTurn(turn_seconds))
+                turn = ReplayTurn(turn_seconds, pause_monitor=diagnostics.pause_monitor,
+                                  turn_id=row['turn_id'])
+                token = replay_turn.set(turn)
                 try:
-                    return fetch_retain_streamed(row, config, client)
+                    result = fetch_retain_streamed(row, config, client)
                 finally:
                     replay_turn.reset(token)
-            return fetch_parse_scan(row, config, jobs, client,
-                False if scanner_thread is not None else not acquire_only)
+            else:
+                result = fetch_parse_scan(row, config, jobs, client,
+                    False if scanner_thread is not None else not acquire_only)
+            result['turn_id'] = row['turn_id']
+            return result
+        except BaseException as exc:
+            # Keep correlation across HttpClient wrappers and validation errors.
+            exc.turn_id = row['turn_id']
+            if turn is not None and turn.proven_no_request_sent:
+                exc.proven_no_request_sent = True
+            raise
         finally:
             with finished_lock:
                 finished_at[int(row['id'])] = time.monotonic()
@@ -1013,7 +1027,10 @@ def download_archive(
     last_completion = time.monotonic()
     last_stall_message = time.monotonic()
     from .session import AcquisitionExecutor
+    keep_awake = SystemAwakeRequest(config.network.keep_system_awake)
+    logical_admitted = logical_outcomes = pause_interruptions = unsent_refunds = 0
     try:
+        keep_awake.start()
         executor, owns_executor = acquisition_client(('text_workers', id(database), config.workers),
             lambda: AcquisitionExecutor(max_workers=config.workers, thread_name_prefix='archive-scout'))
         with (executor if owns_executor else nullcontext(executor)) as pool:
@@ -1066,7 +1083,13 @@ def download_archive(
                     'buffered_fresh_captures': len(fresh_rows),
                     'fresh_cursor_open': bool(fresh_remaining),
                     'batch_attempts_completed': completed,
-                    'batch_attempts_admitted': total,
+                    'batch_attempts_admitted': total,  # legacy queue estimate, retained for compatibility
+                    'logical_attempts_admitted': logical_admitted,
+                    'logical_attempt_outcomes': logical_outcomes,
+                    'logical_attempts_outstanding': logical_admitted-logical_outcomes,
+                    'process_pause_interruptions': pause_interruptions,
+                    'proven_unsent_attempt_refunds': unsent_refunds,
+                    'keep_system_awake': keep_awake.snapshot(),
                     'database_admission_busy': dict(admission_busy),
                     'batch_phase': batch_phase,
                     'cleanup_seconds': time.monotonic()-cleanup_started if cleanup_started is not None else 0.0,
@@ -1090,7 +1113,7 @@ def download_archive(
             retry_poll_at = 0.0
 
             def submit_available() -> None:
-                nonlocal fresh_admitted, fresh_remaining, total, excluded, retry_poll_at
+                nonlocal fresh_admitted, fresh_remaining, total, excluded, retry_poll_at, logical_admitted
                 slots = dispatch_capacity() - len(futures)
                 if slots <= 0:
                     return
@@ -1135,7 +1158,7 @@ def download_archive(
                                         if any(item["id"] == retry_row["id"] for item in rows):
                                             continue
                                         rows.append(retry_row)
-                                        total += 1  # an additional physical attempt, not a new capture identity
+                                        total += 1  # an additional logical turn, not a new capture identity
                                         continue
                                     if not fresh_remaining:
                                         break
@@ -1204,8 +1227,12 @@ def download_archive(
                     if busy_attempts:
                         admission_busy['seconds'] += time.monotonic() - admission_started
                     database.execute(f"PRAGMA busy_timeout={busy_timeout}")
-                for row in rows:
+                for current_row in rows:
+                    row = dict(current_row)
+                    row['turn_id'] = uuid4().hex
                     futures[pool.submit(measured_fetch, row)] = row
+                    logical_admitted += 1
+                    diagnostics.admitted(row)
 
             while futures or fresh_remaining or parked:
                 diagnostics.watchdog.beat('queue admission')
@@ -1283,6 +1310,7 @@ def download_archive(
                     with finished_lock:
                         finished = finished_at.pop(int(row['id']), outcome_started)
                     observe_owner('completed_wait', max(0.0, outcome_started - finished))
+                    logical_outcomes += 1
                     outcome_state = None
                     retained_after_failure = None
                     try:
@@ -1323,6 +1351,19 @@ def download_archive(
                                 (row['state'], row['download_attempts'], utc_now(), row['id']))
                         parked.append(row)
                         dispatch_deferrals += 1
+                        continue
+                    except ReplayPauseInterrupted as exc:
+                        # Revert only this owner's charged admission. A recorded
+                        # observation gap is not capture failure evidence. Keep
+                        # earlier errors/schedules and raw backend diagnostics.
+                        with database_write_lock, database:
+                            database.execute("""UPDATE captures SET state=?,download_attempts=?,updated_at=?
+                                WHERE id=? AND state='downloading' AND download_attempts=?""",
+                                (row['state'], row['download_attempts'], utc_now(), row['id'],
+                                 row['download_attempts']+1))
+                        diagnostics.interruption(row, exc)
+                        pause_interruptions += 1
+                        parked.append(row)
                         continue
                     except NonTextResponse as exc:
                         outcome_state = 'skipped'
@@ -1434,6 +1475,16 @@ def download_archive(
                             category, str(row["original_url"]), "text download", status
                         )
                         with database_write_lock, database:
+                            if getattr(exc, 'proven_no_request_sent', False) is True and retained_after_failure is None:
+                                # This proof is supplied by the transport for
+                                # setup failures before any request/response.
+                                # Keep connection history and bounded retry
+                                # scheduling; only the capture-attempt debit is
+                                # refunded. Ambiguous failures remain charged.
+                                refunded = database.execute("""UPDATE captures SET download_attempts=?
+                                    WHERE id=? AND state='downloading' AND download_attempts=?""",
+                                    (row['download_attempts'], row['id'], row['download_attempts']+1))
+                                unsent_refunds += refunded.rowcount
                             if retained_after_failure is not None:
                                 _save_payload_evidence(database, retained_after_failure)
                                 database.execute("""UPDATE captures SET state='downloaded_unscanned',
@@ -1553,22 +1604,25 @@ def download_archive(
                         )
                     observe_owner('callback', time.monotonic() - callback_started)
     finally:
+        keep_awake.close()
         batch_failure = sys.exc_info()[1]
         batch_phase = "stopped" if isinstance(batch_failure, Stopped) else "failed" if batch_failure else "batch_finished"
         cleanup_started = time.monotonic()
         diagnostics.watchdog.beat('scanner and transport cleanup')
-        # Drain local scans on clean completion, but honor Stop promptly.
-        scanner_finish.set()
-        scanner_wakeup.set()
-        if scanner_thread is not None:
-            scanner_thread.join()
-        if owns_client:
-            client.close()
-        if scanner_thread is not None and reconciliation_finished:
-            mark_reconciled(database, config)
         try:
+            # Drain local scans on clean completion, but honor Stop promptly.
+            scanner_finish.set()
+            scanner_wakeup.set()
+            if scanner_thread is not None:
+                scanner_thread.join()
+            if owns_client:
+                client.close()
+            if scanner_thread is not None and reconciliation_finished:
+                mark_reconciled(database, config)
             diagnostics.finish_batch(saved_this_pass, force=batch_failure is not None, final=owns_diagnostics)
         finally:
+            # Cleanup errors must not leave the operational heartbeat running,
+            # including when optional diagnostic file output is disabled.
             diagnostics.watchdog.close()
     if callback and held_failures:
         size_detail = (f" {oversized_failures:,} exceeded the configured text size limit "

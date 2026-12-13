@@ -19,6 +19,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from collections import Counter
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,7 +33,8 @@ from ..events import Stopped
 from ..error_runs import active_error_run, request_identity, safe_url
 from ..runtime import ensure_frozen_bundle_available
 from .replay_turn import (
-    ReplayDispatchDeferred, ReplayTurnExpired, ReplayTurnInterrupted, replay_timeout, replay_turn,
+    ReplayDispatchDeferred, ReplayPauseInterrupted, ReplayTurnExpired, ReplayTurnInterrupted,
+    replay_timeout, replay_turn,
 )
 
 try:
@@ -136,6 +138,11 @@ class TransportExhaustedError(RuntimeError):
         self.connection_failed = bool(failures) and all(
             is_transport_connection_failure(exc) for _, exc in failures
         )
+        active_turn = replay_turn.get()
+        self.turn_id = active_turn.turn_id if active_turn is not None else None
+        self.proven_no_request_sent = (active_turn.proven_no_request_sent if active_turn is not None
+            else bool(failures) and all(getattr(error, 'proven_no_request_sent', False)
+                                       for _, error in failures))
         summary = "; ".join(f"{name}: {type(exc).__name__}: {exc}" for name, exc in failures)
         super().__init__(f"attempted network backend(s) failed for {url}: {summary}")
 
@@ -237,15 +244,50 @@ def transport_failure_phase(exc):
     if any(isinstance(error, (ssl.SSLError, httpx.ProxyError, urllib3.exceptions.ProxyError))
            or isinstance(error, CurlTransportError) and error.curl_code in {35, 60, 97} for error in chain):
         return 'tls_or_proxy'
-    if any(isinstance(error, ConnectionRefusedError)
-           or isinstance(error, OSError) and (error.errno in {errno.ECONNREFUSED, 10061}
-                or getattr(error, 'winerror', None) == 10061) for error in chain):
+    if is_transport_connection_refused(exc):
         return 'connection_refused'
     if is_transport_connection_failure(exc):
         return 'connect_timeout' if is_transport_timeout(exc) else 'connection_setup'
     if is_transport_timeout(exc):
         return 'response_timeout'
     return 'transport_other'
+
+
+def is_transport_connection_refused(exc: BaseException) -> bool:
+    """Only explicit connect refusals qualify for suppressing library fallback.
+
+    Curl exit 7 alone includes failures other than refusal. Connection resets,
+    TLS failures and protocol errors keep their independent backend fallback.
+    """
+    if getattr(exc, 'response_started', False):
+        return False
+    chain = list(exception_chain(exc))
+    if any(isinstance(error, (httpx.ReadError, httpx.RemoteProtocolError,
+                              ssl.SSLError, urllib3.exceptions.ProtocolError)) for error in chain):
+        return False
+    for error in chain:
+        if isinstance(error, ConnectionRefusedError):
+            return True
+        if isinstance(error, OSError) and (error.errno in {errno.ECONNREFUSED, 10061}
+                or getattr(error, 'winerror', None) == 10061):
+            return True
+        if isinstance(error, (httpx.ConnectError, urllib3.exceptions.NewConnectionError)):
+            if re.search(r'\bconnection refused\b|\bwinerror\s+10061\b|\berrno\s+111\b',
+                         str(error).casefold()):
+                return True
+        if isinstance(error, CurlTransportError) and error.curl_code == 7:
+            if re.search(r'\bconnection refused\b', str(error).casefold()):
+                return True
+    return False
+
+
+def _proven_setup_failure(exc):
+    if getattr(exc, 'response_started', False):
+        return False
+    return is_transport_connection_refused(exc) or any(
+        isinstance(error, (socket.gaierror, urllib3.exceptions.NameResolutionError))
+        or isinstance(error, CurlTransportError) and error.curl_code in {5, 6}
+        for error in exception_chain(exc))
 
 
 def is_transport_read_timeout(exc: BaseException) -> bool:
@@ -760,6 +802,10 @@ class _BackendControls:
     diagnostic_status: int | None = None
     dial_target: tuple[str, int] | None = None
     connected_peer: tuple[str, int] | None = None
+    request_callback: Callable[[], None] | None = None
+    headers_callback: Callable[[int], None] | None = None
+    request_calls: int = 0
+    headers_received: int = 0
 
 
 _backend_controls: ContextVar[_BackendControls | None] = ContextVar("backend_controls", default=None)
@@ -767,7 +813,13 @@ _backend_controls: ContextVar[_BackendControls | None] = ContextVar("backend_con
 
 def _backend_attempted(url: str) -> None:
     controls = _backend_controls.get()
-    if controls is not None and controls.capture_diagnostics:
+    if controls is not None:
+        controls.request_calls += 1
+        if controls.request_callback is not None:
+            controls.request_callback()
+        active_turn = replay_turn.get()
+        if active_turn is not None:
+            active_turn.physical_request_calls += 1
         controls.diagnostic_url = url
         controls.diagnostic_status = None
         controls.dial_target = None
@@ -796,6 +848,12 @@ def _backend_received_headers(status: int) -> None:
     if controls is None or not 200 <= status <= 599:
         return
     controls.response_status = status
+    controls.headers_received += 1
+    if controls.headers_callback is not None:
+        controls.headers_callback(status)
+    active_turn = replay_turn.get()
+    if active_turn is not None:
+        active_turn.response_headers_received += 1
     if controls.capture_diagnostics:
         controls.diagnostic_status = status
     if controls.on_headers is not None:
@@ -1217,9 +1275,7 @@ class Urllib3Backend:
                 _backend_peer(lambda: response.connection.sock.getpeername())
                 if int(response.status) not in {301, 302, 303, 307, 308}:
                     break
-                controls = _backend_controls.get()
-                if controls is not None:
-                    controls.diagnostic_status = int(response.status)
+                _backend_received_headers(int(response.status))
                 location = response.headers.get("Location")
                 if not location:
                     if redirect_validator:
@@ -1306,9 +1362,7 @@ class Urllib3Backend:
                 _backend_peer(lambda: response.connection.sock.getpeername())
                 if int(response.status) not in {301, 302, 303, 307, 308}:
                     break
-                controls = _backend_controls.get()
-                if controls is not None:
-                    controls.diagnostic_status = int(response.status)
+                _backend_received_headers(int(response.status))
                 location = response.headers.get("Location")
                 if not location:
                     if redirect_validator:
@@ -1720,6 +1774,7 @@ class ResilientTransport:
     BACKEND_RECOVERY_SECONDS = 30.0
     CONNECTION_FAILURE_THRESHOLD = 3
     REPLAY_RECOVERY_CONFIRMATIONS = 2
+    REPLAY_PARTIAL_RESPONSE_WINDOW = 30.0
 
     def __init__(
         self,
@@ -1748,6 +1803,14 @@ class ResilientTransport:
         self.replay_route_recovery = False
         self.replay_recovery_incidents = 0
         self.replay_confirmations_remaining = 0
+        self.replay_probe_not_before = 0.0
+        self.last_replay_answer_at: float | None = None
+        self.physical_backend_attempts = 0
+        self.physical_request_calls = 0
+        self.response_headers_received = Counter()
+        self.backend_failures = Counter()
+        self.interrupted_by_pause = 0
+        self.proven_unsent_failures = 0
         self.fallback_pacer = None
         self.last_success: str | None = None
         # Explicit backends must not instantiate unused stacks. In particular,
@@ -1799,6 +1862,18 @@ class ResilientTransport:
                 "connection_failure_streaks": dict(getattr(self, "connection_failure_streaks", {})),
                 "replay_recovery_incidents": getattr(self, "replay_recovery_incidents", 0),
                 "replay_confirmations_remaining": getattr(self, "replay_confirmations_remaining", 0),
+                "replay_probe_delay_seconds": round(max(0.0,
+                    getattr(self, 'replay_probe_not_before', 0.0) - now), 3),
+                "last_replay_answer_age_seconds": (None if getattr(self, 'last_replay_answer_at', None) is None
+                    else round(max(0.0, now - self.last_replay_answer_at), 3)),
+                "physical_backend_attempts": getattr(self, 'physical_backend_attempts', 0),
+                "physical_request_calls": getattr(self, 'physical_request_calls', 0),
+                "response_headers_received": dict(getattr(self, 'response_headers_received', {})),
+                "backend_failures": dict(getattr(self, 'backend_failures', {})),
+                "interrupted_by_pause": getattr(self, 'interrupted_by_pause', 0),
+                "proven_unsent_failures": getattr(self, 'proven_unsent_failures', 0),
+                "request_counter_semantics": 'Backend request calls, including redirect hops; '
+                                             'not TCP connections or confirmed wire sends.',
             }
 
     def dispatch_slots(self, slots: int) -> int:
@@ -1806,6 +1881,8 @@ class ResilientTransport:
             now = time.monotonic()
             if getattr(self, 'replay_confirmations_remaining', 0):
                 slots = min(slots, 1)
+                if self.recovery_probes or now < getattr(self, 'replay_probe_not_before', 0.0):
+                    return 0
             if any(name not in self.cooldown_until for name in self.order):
                 return slots
             return min(slots, sum(self.cooldown_until[name] <= now and name not in self.recovery_probes
@@ -1829,11 +1906,20 @@ class ResilientTransport:
                 now = time.monotonic()
                 incident = (self.replay_recovery_incidents
                             if getattr(self, 'replay_confirmations_remaining', 0) else None)
-                for route in candidates:
+                # One probe is shared by all libraries during a replay outage.
+                # Separate backend permits must not turn it into three probes.
+                probe_waiting = (self.recovery_probes
+                    or now < getattr(self, 'replay_probe_not_before', 0.0))
+                available = () if incident is not None and probe_waiting else candidates
+                for route in available:
                     if route not in self.cooldown_until:
+                        if incident is not None:
+                            self.recovery_probes.add(route)
+                            self.probe_started[route] = now
                         return _BackendTurn(route, self.backend_generations.get(route, 0),
+                                            probe=incident is not None,
                                             replay_recovery_incident=incident)
-                for route in candidates:
+                for route in available:
                     if self.cooldown_until[route] <= now and route not in self.recovery_probes:
                         self.recovery_probes.add(route)
                         self.probe_started[route] = now
@@ -1856,12 +1942,21 @@ class ResilientTransport:
                 self.connection_failure_streaks = {}
             current = self.backend_generations.get(name, 0)
             if succeeded is True:
-                if (replied and getattr(self, 'replay_confirmations_remaining', 0)
-                        and turn.replay_recovery_incident == self.replay_recovery_incidents):
-                    self.replay_confirmations_remaining -= 1
+                if replied:
+                    self.last_replay_answer_at = time.monotonic()
                 changed = self.last_success != name
-                recovering = name in self.cooldown_until or name in self.recovery_probes
                 self.last_success = name
+                if name in self.recovery_probes and not (turn.probe and current == turn.generation):
+                    # A late response is useful reachability evidence, but it
+                    # does not own the newer exclusive probe's reservation.
+                    self.condition.notify_all()
+                    return changed
+                if (replied and getattr(self, 'replay_confirmations_remaining', 0)
+                        and turn.replay_recovery_incident == self.replay_recovery_incidents
+                        and current == turn.generation):
+                    self.replay_confirmations_remaining -= 1
+                    self.replay_probe_not_before = 0.0
+                recovering = name in self.cooldown_until or name in self.recovery_probes
                 self.connection_failure_streaks.pop(name, None)
                 self.cooldown_until.pop(name, None)
                 self.recovery_probes.discard(name)
@@ -1883,10 +1978,17 @@ class ResilientTransport:
                     self.backend_generations[name] = current + 1
                 if getattr(self, 'replay_route_recovery', False):
                     if self.replay_confirmations_remaining:
-                        self.replay_confirmations_remaining = self.REPLAY_RECOVERY_CONFIRMATIONS
-                    elif all(backend in self.cooldown_until for backend in self.order):
+                        # A late pre-incident failure must not erase evidence
+                        # collected by the current recovery probe.
+                        if turn.replay_recovery_incident == self.replay_recovery_incidents:
+                            self.replay_confirmations_remaining = self.REPLAY_RECOVERY_CONFIRMATIONS
+                            self.replay_probe_not_before = time.monotonic() + self.BACKEND_RECOVERY_SECONDS
+                    elif (all(backend in self.cooldown_until for backend in self.order)
+                          and (getattr(self, 'last_replay_answer_at', None) is None
+                               or time.monotonic() - self.last_replay_answer_at > self.REPLAY_PARTIAL_RESPONSE_WINDOW)):
                         self.replay_recovery_incidents += 1
                         self.replay_confirmations_remaining = self.REPLAY_RECOVERY_CONFIRMATIONS
+                        self.replay_probe_not_before = time.monotonic() + self.BACKEND_RECOVERY_SECONDS
             if turn.probe or succeeded is False:
                 self.condition.notify_all()
             return False
@@ -1936,24 +2038,68 @@ class ResilientTransport:
         if replay is not None:
             try:
                 replay.start()
-            except ReplayTurnExpired:
+            except (ReplayTurnExpired, ReplayPauseInterrupted):
                 self._backend_result(turn, None)
                 raise
         on_headers = lambda: self._backend_reachable(turn)
         controls = _BackendControls(pacer, permit_checker, on_headers, response_callback,
-                                    capture_diagnostics=getattr(self, 'error_run', None) is not None)
+                                    capture_diagnostics=getattr(self, 'error_run', None) is not None,
+                                    request_callback=self._count_request,
+                                    headers_callback=self._count_headers)
+        with self.condition:
+            self.physical_backend_attempts = getattr(self, 'physical_backend_attempts', 0) + 1
         return _backend_controls.set(controls)
 
+    def _count_request(self):
+        with self.condition:
+            self.physical_request_calls = getattr(self, 'physical_request_calls', 0) + 1
+
+    def _count_headers(self, status):
+        with self.condition:
+            if not hasattr(self, 'response_headers_received'):
+                self.response_headers_received = Counter()
+            self.response_headers_received[str(status)] += 1
+
+    def _interrupted_failure(self, turn, error):
+        active_turn = replay_turn.get()
+        if active_turn is None:
+            return
+        try:
+            active_turn.check_pause()
+        except ReplayPauseInterrupted as interrupted:
+            self._backend_result(turn, None)
+            with self.condition:
+                self.interrupted_by_pause = getattr(self, 'interrupted_by_pause', 0) + 1
+            raise interrupted from error
+
     def _note_failure(self, turn, url, exc, started, *, phase=None, expected_digest=''):
+        controls = _backend_controls.get()
+        active_turn = replay_turn.get()
+        interruption = active_turn.pause_evidence() if active_turn is not None else None
+        phase = phase or transport_failure_phase(exc)
+        proven_unsent = bool(controls and controls.request_calls == 1
+                            and not controls.headers_received and _proven_setup_failure(exc))
+        exc.proven_no_request_sent = proven_unsent
+        if active_turn is not None:
+            exc.turn_id = active_turn.turn_id
+            if proven_unsent:
+                active_turn.proven_unsent_failures += 1
+        with self.condition:
+            if not hasattr(self, 'backend_failures'):
+                self.backend_failures = Counter()
+            self.backend_failures[phase] += 1
+            if proven_unsent:
+                self.proven_unsent_failures = getattr(self, 'proven_unsent_failures', 0) + 1
         run = getattr(self, 'error_run', None)
         if run is None:
             return
-        controls = _backend_controls.get()
         try:
             run.backend_failure(url, controls.diagnostic_url or url, turn.name,
-                                phase or transport_failure_phase(exc), exc, time.monotonic() - started,
+                                phase, exc, time.monotonic() - started,
                                 controls.diagnostic_status, probe=turn.probe, expected_digest=expected_digest,
-                                dial_target=controls.dial_target, connected_peer=controls.connected_peer)
+                                dial_target=controls.dial_target, connected_peer=controls.connected_peer,
+                                turn_id=active_turn.turn_id if active_turn is not None else None,
+                                interruption=interruption)
         except Exception:
             pass
 
@@ -1965,6 +2111,7 @@ class ResilientTransport:
             identity = request_identity(url)
             controls = _backend_controls.get()
             run.record('failures', 'http_response', {**identity, 'backend': response.backend,
+                'turn_id': replay_turn.get().turn_id if replay_turn.get() is not None else None,
                 'status': response.status, 'backend_seconds': round(response.elapsed, 3),
                 'dial_target': controls.dial_target, 'connected_peer': controls.connected_peer,
                 'final_url': safe_url(response.final_url), 'headers': {
@@ -2006,6 +2153,17 @@ class ResilientTransport:
                 if _backend_controls.get().on_headers is not None:
                     self._backend_result(turn, True, replied=True)
                 raise
+            except ReplayPauseInterrupted as exc:
+                self._note_failure(turn, url, exc, started, phase='interrupted_by_pause')
+                self._backend_result(turn, None)
+                with self.condition:
+                    self.interrupted_by_pause += 1
+                raise
+            except ReplayTurnExpired as exc:
+                self._note_failure(turn, url, exc, started, phase='replay_deadline')
+                self._interrupted_failure(turn, exc)
+                self._backend_result(turn, None)
+                raise
             except (PermitRevoked, Stopped):
                 self._backend_result(turn, None)
                 raise
@@ -2031,11 +2189,16 @@ class ResilientTransport:
                 had_headers = _backend_controls.get().response_status is not None
                 _backend_controls.reset(context)
             last_error = failures[-1][1]
+            self._interrupted_failure(turn, last_error)
             # A read/first-byte timeout does not establish a broken backend.
             pool_timeout = is_transport_pool_timeout(last_error)
             self._backend_result(turn, None if had_headers or pool_timeout or (is_transport_read_timeout(last_error)
                 and not getattr(last_error, "response_started", False)) else not is_transport_connection_failure(last_error))
-            if pool_timeout or getattr(last_error, "response_started", False) or isinstance(last_error, IncompleteRepresentationError):
+            if is_transport_connection_refused(last_error) and self.callback:
+                self.callback(f"Network backend {name} was refused during connection setup; request requeued for recovery…")
+            if (pool_timeout or getattr(last_error, "response_started", False)
+                    or isinstance(last_error, IncompleteRepresentationError)
+                    or is_transport_connection_refused(last_error)):
                 break
             if is_transport_read_timeout(last_error) or (
                 'deadline' in options and is_transport_timeout(last_error)
@@ -2101,7 +2264,18 @@ class ResilientTransport:
                 if _backend_controls.get().on_headers is not None:
                     self._backend_result(turn, True, replied=True)
                 raise
-            except (PermitRevoked, ReplayTurnExpired, Stopped):
+            except ReplayPauseInterrupted as exc:
+                self._note_failure(turn, url, exc, started, phase='interrupted_by_pause', expected_digest=expected_digest)
+                self._backend_result(turn, None)
+                with self.condition:
+                    self.interrupted_by_pause += 1
+                raise
+            except ReplayTurnExpired as exc:
+                self._note_failure(turn, url, exc, started, phase='replay_deadline', expected_digest=expected_digest)
+                self._interrupted_failure(turn, exc)
+                self._backend_result(turn, None)
+                raise
+            except (PermitRevoked, Stopped):
                 self._backend_result(turn, None)
                 raise
             except OSError as exc:
@@ -2128,17 +2302,27 @@ class ResilientTransport:
             if not partial_ready:
                 destination.unlink(missing_ok=True)
             last_error = failures[-1][1]
+            self._interrupted_failure(turn, last_error)
             pool_timeout = is_transport_pool_timeout(last_error)
             if replay_turn.get() is not None and is_transport_timeout(last_error):
                 try:
                     replay_timeout()
+                except ReplayPauseInterrupted as exc:
+                    self._backend_result(turn, None)
+                    with self.condition:
+                        self.interrupted_by_pause += 1
+                    raise exc from last_error
                 except ReplayTurnExpired as exc:
                     self._backend_result(turn, None)
                     raise exc from last_error
             self._backend_result(turn, None if had_headers or partial_ready or pool_timeout or (is_transport_read_timeout(last_error)
                                      and not getattr(last_error, "response_started", False))
                                  else not is_transport_connection_failure(last_error))
-            if partial_ready or pool_timeout or getattr(last_error, "response_started", False) or isinstance(last_error, IncompleteRepresentationError):
+            if is_transport_connection_refused(last_error) and self.callback:
+                self.callback(f"Network backend {name} was refused during connection setup; capture requeued for recovery…")
+            if (partial_ready or pool_timeout or getattr(last_error, "response_started", False)
+                    or isinstance(last_error, IncompleteRepresentationError)
+                    or is_transport_connection_refused(last_error)):
                 break
             if is_transport_read_timeout(last_error):
                 if self.callback:

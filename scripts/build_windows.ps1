@@ -11,6 +11,8 @@ $Executable = Join-Path $PWD "dist\ArchiveScout\ArchiveScout.exe"
 $CLIExecutable = Join-Path $PWD "dist\ArchiveScoutCLI\ArchiveScoutCLI.exe"
 
 if (-not $SkipBuild) {
+    python scripts/write_build_manifest.py
+    if ($LASTEXITCODE -ne 0) { throw "Source provenance generation failed" }
     Remove-Item build,dist -Recurse -Force -ErrorAction SilentlyContinue
     if (-not $SkipPackaging) {
         Remove-Item release -Recurse -Force -ErrorAction SilentlyContinue
@@ -26,6 +28,7 @@ if (-not $SkipBuild) {
         --version-file packaging/windows/version_info.txt `
         --add-data "archive_scout/assets/archive_scout.png;assets" `
         --add-data "archive_scout/assets/archive_scout.ico;assets" `
+        --add-data "archive_scout/build_manifest.json;archive_scout" `
         --add-data "archive_scout/assets/domains;archive_scout/assets/domains" --collect-all truststore `
         --collect-all urllib3 `
         --collect-all httpx `
@@ -42,6 +45,7 @@ if (-not $SkipBuild) {
         --noupx `
         --name ArchiveScoutCLI `
         --version-file packaging/windows/version_info.txt `
+        --add-data "archive_scout/build_manifest.json;archive_scout" `
         --add-data "archive_scout/assets/domains;archive_scout/assets/domains" --collect-all truststore `
         --collect-all urllib3 `
         --collect-all httpx `

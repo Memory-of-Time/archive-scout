@@ -24,7 +24,7 @@ from ..downloads.rate_limit import FixedRateLimiter, SharedHostGate
 from ..events import Stopped
 from ..json_codec import JSONDecodeErrors, loads as json_loads
 from ..network.replay_turn import (
-    ReplayDispatchDeferred, ReplayTurnExpired, ReplayTurnInterrupted, replay_timeout, replay_turn,
+    ReplayDispatchDeferred, ReplayPauseInterrupted, ReplayTurnExpired, ReplayTurnInterrupted, replay_timeout, replay_turn,
 )
 from ..network.transports import (
     RedirectPolicyError,
@@ -53,6 +53,7 @@ class TransientRequestError(RuntimeError):
         connection_failed: bool = False,
         splittable: bool = False,
         endpoint: str | None = None,
+        response_started: bool = False,
     ) -> None:
         super().__init__(message)
         self.status = status
@@ -61,6 +62,7 @@ class TransientRequestError(RuntimeError):
         self.timed_out = bool(timed_out or read_timed_out)
         self.splittable = splittable
         self.endpoint = endpoint
+        self.response_started = bool(response_started)
 
 
 class MalformedCDXResponse(TransientRequestError):
@@ -136,6 +138,8 @@ class CDXRows:
 
     rows: list[CDXRow]
     resume_key: str | None = None
+    endpoint: str = ""
+    empty_text_body: bool = False
 
 
 def is_timeout_error(exc: BaseException) -> bool:
@@ -314,9 +318,16 @@ class HttpClient:
             self.host_gate.finish_request(permit, recovered=True)
             if self.coordinated_connection_recovery:
                 self.host_gate.connection_success()
-            error_class = MalformedCDXResponse if splittable else TransientRequestError
-            raise error_class(f"representation failure for {url}: {exc}",
-                              splittable=splittable) from exc
+            timed_out = bool(exc.timed_out or exc.read_timed_out or any(
+                is_transport_timeout(error) for _, error in exc.failures))
+            error_class = TransientRequestError if timed_out or not splittable else MalformedCDXResponse
+            failure = error_class(
+                f"{'response body timed out' if timed_out else 'representation failure'} for {url}: {exc}",
+                timed_out=timed_out, read_timed_out=timed_out,
+                splittable=splittable,
+            )
+            failure.response_started = True
+            raise failure from exc
         if exc.connection_failed:
             self.host_gate.finish_request(permit, recovered=False)
             if self.coordinated_connection_recovery:
@@ -419,6 +430,9 @@ class HttpClient:
                 self.host_gate.finish_request(permit, recovered=False)
                 continue
             except (RateLimitDeferred, Stopped):
+                self.host_gate.finish_request(permit, recovered=False)
+                raise
+            except ReplayPauseInterrupted:
                 self.host_gate.finish_request(permit, recovered=False)
                 raise
             except RuntimeError as exc:
@@ -631,6 +645,10 @@ class HttpClient:
                 self._discard_untracked_partial(destination)
                 self.host_gate.finish_request(permit, recovered=False)
                 raise
+            except ReplayPauseInterrupted:
+                self._discard_untracked_partial(destination)
+                self.host_gate.finish_request(permit, recovered=False)
+                raise
             except RuntimeError as exc:
                 self._discard_untracked_partial(destination)
                 if isinstance(exc, TransportExhaustedError):
@@ -767,9 +785,11 @@ class HttpClient:
             for format_name in attempts:
                 request_params = text_params if format_name == "text" else params
                 full_url = endpoint + "?" + urllib.parse.urlencode(request_params, doseq=True)
+                response_received = False
                 try:
                     accept = "text/plain,*/*" if format_name == "text" else "application/json,text/plain,*/*"
                     response = self.get(full_url, max_bytes, accept)
+                    response_received = True
                     if format_name == "text":
                         payload = (
                             parse_json_response(response["data"], endpoint)
@@ -792,6 +812,8 @@ class HttpClient:
                         self._remember_endpoint_failure(endpoint)
                         exc.endpoint = endpoint
                         raise
+                    if response_received:
+                        exc.response_started = True
                     first_error = first_error or exc
                     description = str(exc).casefold()
                     if any(token in description for token in
@@ -855,6 +877,8 @@ class HttpClient:
                     endpoint=endpoint,
                 )
             failure.endpoint = endpoint
+            if response_received:
+                failure.response_started = True
             failures.append((endpoint, failure))
             self._report_cdx_endpoint_failure(
                 endpoint, failure, endpoints[endpoint_index + 1] if endpoint_index + 1 < len(endpoints) else None,
@@ -870,6 +894,7 @@ class HttpClient:
             timed_out=timed_out,
             read_timed_out=any(exc.read_timed_out for _, exc in failures),
             connection_failed=bool(failures) and all(exc.connection_failed for _, exc in failures),
+            response_started=any(exc.response_started for _, exc in failures),
             splittable=splittable or timed_out,
         ) from (failures[-1][1] if failures else None)
 
@@ -914,9 +939,11 @@ class HttpClient:
             for format_name in attempts:
                 request_params = text_params if format_name == "text" else params
                 full_url = endpoint + "?" + urllib.parse.urlencode(request_params, doseq=True)
+                response_received = False
                 try:
                     accept = "text/plain,*/*" if format_name == "text" else "application/json,text/plain,*/*"
                     response = self.get(full_url, max_bytes, accept)
+                    response_received = True
                     if format_name == "text":
                         result = (
                             parse_cdx_rows_payload(parse_json_response(response["data"], endpoint))
@@ -925,6 +952,7 @@ class HttpClient:
                         )
                     else:
                         result = parse_cdx_rows_payload(parse_json_response(response["data"], endpoint))
+                    result.endpoint = endpoint
                     self._remember_endpoint_success(endpoint)
                     return result
                 except MemoryError as exc:
@@ -939,6 +967,8 @@ class HttpClient:
                         self._remember_endpoint_failure(endpoint)
                         exc.endpoint = endpoint
                         raise
+                    if response_received:
+                        exc.response_started = True
                     first_error = first_error or exc
                     description = str(exc).casefold()
                     if any(token in description for token in
@@ -988,6 +1018,8 @@ class HttpClient:
                 endpoint=endpoint,
             )
             failure.endpoint = endpoint
+            if response_received:
+                failure.response_started = True
             failures.append((endpoint, failure))
             self._report_cdx_endpoint_failure(
                 endpoint, failure, endpoints[endpoint_index + 1] if endpoint_index + 1 < len(endpoints) else None,
@@ -1002,6 +1034,7 @@ class HttpClient:
             timed_out=timed_out,
             read_timed_out=any(exc.read_timed_out for _, exc in failures),
             connection_failed=bool(failures) and all(exc.connection_failed for _, exc in failures),
+            response_started=any(exc.response_started for _, exc in failures),
             splittable=timed_out or any(exc.splittable for _, exc in failures),
         ) from (failures[-1][1] if failures else None)
 
@@ -1063,10 +1096,14 @@ class HttpClient:
         for endpoint_index, endpoint in enumerate(endpoints):
             endpoint_started = time.monotonic()
             full_url = endpoint + "?" + urllib.parse.urlencode(params, doseq=True)
+            response_received = False
             try:
                 response = self.get(full_url, max_bytes, "application/json,*/*")
+                response_received = True
                 payload = parse_json_response(response["data"], endpoint)
                 result = parse_cdx_rows_payload(payload) if compact else payload
+                if compact:
+                    result.endpoint = endpoint
                 self._remember_endpoint_success(endpoint)
                 return result
             except MemoryError as exc:
@@ -1109,6 +1146,8 @@ class HttpClient:
                     splittable=True,
                     endpoint=endpoint,
                 )
+            if response_received:
+                failure.response_started = True
             self._remember_endpoint_failure(endpoint)
             failures.append((endpoint, failure))
             self._report_cdx_endpoint_failure(
@@ -1123,6 +1162,7 @@ class HttpClient:
             timed_out=any(exc.timed_out for _, exc in failures),
             read_timed_out=any(exc.read_timed_out for _, exc in failures),
             connection_failed=bool(failures) and all(exc.connection_failed for _, exc in failures),
+            response_started=any(exc.response_started for _, exc in failures),
             splittable=any(exc.splittable for _, exc in failures),
         ) from (failures[-1][1] if failures else None)
 
@@ -1281,12 +1321,12 @@ def parse_cdx_text_rows(
 ) -> CDXRows:
     """Parse line-oriented CDX output in one pass with bounded duplication.
 
-    A normal 200 response with no rows is a valid empty result. This matters for
-    sparse sites and date windows; treating it as a broken connection caused some
-    projects to keep subdividing and retrying work that was already complete.
+    Preserve an empty text result for parser compatibility, but mark its
+    ambiguous wire representation. The inventory owner confirms it with strict
+    JSON before treating it as terminal zero-row coverage.
     """
     if not data:
-        return CDXRows([])
+        return CDXRows([], empty_text_body=True)
     data = decode_cdx_encoded_body(data)
     # A gzip wrapper can hide a native JSON body even when the endpoint was
     # requested in its efficient line-oriented representation.
@@ -1389,7 +1429,7 @@ def parse_cdx_text_rows(
             endpoint=endpoint,
         )
     resume_key = _decode_field(resume_candidate) if resume_candidate else None
-    return CDXRows(rows, resume_key)
+    return CDXRows(rows, resume_key, empty_text_body=first_nonempty)
 
 
 def cdx_text_fallback_params(params: list[tuple[str, str]]) -> list[tuple[str, str]]:

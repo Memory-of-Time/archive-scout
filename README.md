@@ -1,4 +1,4 @@
-# Archive Scout v1.3.3
+# Archive Scout v1.3.4
 
 **Archive Scout** is an independent, cross-platform desktop and command-line tool for researching and preserving public Wayback Machine captures. It indexes archived URLs, acquires and validates saved bodies, scans selected keyword sets, supports media discovery, and produces reports.
 
@@ -57,6 +57,18 @@ archive-scout discover-urls domains.txt --media videos --from 1996 --to 2026 --o
 Media matching combines CDX MIME types with modern and historical filename extensions, including camera RAW, vector images, legacy video containers, and extensionless URLs labeled as media. Metadata-only matches are candidates. The format list draws on [IANA](https://www.iana.org/assignments/media-types), [MDN image formats](https://developer.mozilla.org/en-US/docs/Web/Media/Guides/Formats/Image_types), [MDN media containers](https://developer.mozilla.org/en-US/docs/Web/Media/Guides/Formats/Containers), [ImageMagick formats](https://imagemagick.org/formats/), [FFmpeg formats](https://ffmpeg.org/general.html#File-Formats), and the [Library of Congress Recommended Formats Statement](https://www.loc.gov/preservation/resources/rfs/format-pref-summary.html).
 
 The legacy CLI `--url-filter` option still opens the original one-page search and its existing checkpoints. [Legacy discovery notes](docs/V131_DISCOVERY_AND_RESUME.md)
+
+## v1.3.4 recovery changes
+
+Indexing now shares connection-outage admission across the current operation, keeping unrelated targets and their retry budgets intact while a single eligible recovery probe checks the route. Body timeouts retain their transient classification, and the configured CDX read timeout is honored up to 180 seconds. Repeated stalls receive bounded automatic revisits; a repeatably invalid or unfinished scope remains visibly incomplete.
+
+A continuation key is saved with the endpoint that issued it. For an older unfinished checkpoint whose endpoint was never recorded, Scout retains the old cursor as evidence and verifies that saved window from its beginning. Previously committed rows remain available. This can repeat part of an unfinished query; completed, unchanged, verified scopes remain reusable.
+
+Replay avoids redundant library attempts after a definite connection refusal, retains explicit HTTP 429/503 restrictions, and detects process observation gaps. Interrupted turns retain their actual response evidence and resume without creating false connection incidents. Diagnostics distinguish logical outcomes, backend attempts, request calls and observed response headers; request calls are not claimed to be wire-level sends.
+
+**Prevent automatic sleep during text acquisition (Windows)** is an optional Network setting and is off by default. While enabled, it requests protection against automatic system idle sleep during text acquisition and releases that request on Stop or completion. The request applies to the current power source, including battery. Leave it off to retain normal battery idle behavior. It does not request that the display stay on or prevent explicit manual sleep.
+
+Frozen builds now embed a source manifest with the commit, runtime-source content hash, Python version and dependency versions. These are included in run diagnostics. See [v1.3.4 validation and patch instructions](docs/V134_RECOVERY_VALIDATION.md) for tests, measured limits and remaining deployment gates. Default workers and request spacing are unchanged.
 
 ## v1.3.0 large-project reliability
 

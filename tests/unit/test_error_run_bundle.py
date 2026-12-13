@@ -81,16 +81,16 @@ class ErrorRunTests(unittest.TestCase):
 
     def test_backend_failure_is_kept_when_the_next_backend_succeeds(self):
         url = f'https://web.archive.org/web/{STAMP}id_/http://bbs.example.test/search.php?sid={SECRET}'
-        cause = ConnectionRefusedError(errno.ECONNREFUSED, 'socket refused')
-        error = httpx.ConnectError('retry the route')
-        error.__cause__ = cause
+        # A protocol-specific failure can benefit from another library.
+        # Confirmed refusal now ends a turn instead of redialling the same route.
+        error = httpx.RemoteProtocolError('fixture malformed response headers')
         with ErrorRun(self.config, 'all', 'all'), closing(ResilientTransport(
                 pool_size=2, connect_timeout=1, read_timeout=1, trust_env=False)) as transport:
             with patch.object(HttpxBackend, 'request', side_effect=error), patch.object(Urllib3Backend, 'request',
                     return_value=TransportResponse(200, {}, url, BODY, 'urllib3', .01)):
                 self.assertEqual(transport.request(url, {}, 1024, threading.Event()).data, BODY)
         finding = next(row for row in self.journal() if row['event'] == 'backend_failure')
-        self.assertEqual((finding['backend'], finding['phase']), ('httpx', 'connection_refused'))
+        self.assertEqual((finding['backend'], finding['phase']), ('httpx', 'transport_other'))
         self.assertEqual(finding['network_endpoint'], {'host': 'web.archive.org', 'port': 443})
         self.assertEqual(finding['capture_timestamp'], STAMP)
         self.assertEqual(finding['replay_modifier'], 'id_')

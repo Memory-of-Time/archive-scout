@@ -10,7 +10,8 @@ from pathlib import Path
 
 class OwnerWatchdog:
     def __init__(self, directory, *, enabled=True, clock=None, build_id=None, run_id=None,
-                 diagnostic_run_id=None, stall_seconds=120.0, repeat_seconds=300.0):
+                 diagnostic_run_id=None, stall_seconds=120.0, repeat_seconds=300.0,
+                 pause_monitor=None):
         self.directory = Path(directory)
         self.enabled = enabled
         self.clock = clock or time.monotonic
@@ -26,8 +27,11 @@ class OwnerWatchdog:
         self.run_id = run_id
         self.diagnostic_run_id = diagnostic_run_id
         self.last_gap = None
+        self.pause_monitor = pause_monitor
 
     def beat(self, stage):
+        if self.pause_monitor is not None and self.thread is not None and not self.stopped.is_set():
+            self.pause_monitor.observe()
         if self.enabled:
             with self.lock:
                 now = self.clock()
@@ -38,10 +42,14 @@ class OwnerWatchdog:
                 self.pulse = (now, stage)
 
     def start(self):
-        if self.enabled and self.thread is None:
+        # Pause accounting is operational, independent of optional diagnostics.
+        # A disabled standalone watchdog still creates no thread or files.
+        if (self.enabled or self.pause_monitor is not None) and self.thread is None:
             self.owner = threading.get_ident()
             self.beat('starting acquisition')
             self.stopped.clear()
+            if self.pause_monitor is not None:
+                self.pause_monitor.start()
             self.thread = threading.Thread(target=self._run,
                 name='archive-acquisition-watchdog', daemon=True)
             self.thread.start()
@@ -53,10 +61,14 @@ class OwnerWatchdog:
             thread.join(timeout=1)
             if not thread.is_alive():
                 self.thread = None
+        if self.pause_monitor is not None:
+            self.pause_monitor.close()
 
     def _run(self):
         while not self.stopped.wait(5.0):
             try:
+                if self.pause_monitor is not None:
+                    self.pause_monitor.observe()
                 self.check()
             except Exception:
                 pass

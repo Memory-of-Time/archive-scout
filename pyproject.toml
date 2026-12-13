@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "archive-scout"
-version = "1.3.3"
+version = "1.3.4"
 description = "A resilient cross-platform desktop workspace for indexing, downloading, reviewing, reconstructing, and analyzing public Wayback Machine captures"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -36,4 +36,4 @@ archive-scout-gui = "archive_scout.app:main"
 include = ["archive_scout*"]
 
 [tool.setuptools.package-data]
-archive_scout = ["assets/*.png", "assets/*.ico", "assets/*.icns", "assets/domains/*"]
+archive_scout = ["build_manifest.json", "assets/*.png", "assets/*.ico", "assets/*.icns", "assets/domains/*"]

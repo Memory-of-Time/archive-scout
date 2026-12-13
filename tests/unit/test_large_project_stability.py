@@ -110,7 +110,7 @@ class LargeProjectStabilityTests(unittest.TestCase):
             self.assertEqual(state["complete"], 1)
             database.close()
 
-    def test_complete_connection_failure_pauses_after_three_saved_attempts(self):
+    def test_complete_connection_failure_pauses_without_charging_three_target_attempts(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             config = ProjectConfig(text_collapse_scope="year", 
@@ -148,7 +148,7 @@ class LargeProjectStabilityTests(unittest.TestCase):
             self.assertEqual(request.call_count, 3)
             state = database.execute("SELECT complete,resume_key FROM index_state").fetchone()
             self.assertEqual(state["complete"], 0)
-            self.assertIn('"failures":3', state["resume_key"])
+            self.assertIn('"failures":0', state["resume_key"])
             database.close()
 
 
@@ -192,7 +192,10 @@ class LargeProjectStabilityTests(unittest.TestCase):
 
             def failed_pages(*_args, **_kwargs):
                 page_attempts.append(1)
-                yield PageFetchResult(0, [], 0.01, offline)
+                health = _kwargs["endpoint_health"]
+                ticket = health.begin()
+                health.finish(ticket, offline)
+                yield PageFetchResult(0, [], 0.01, offline, endpoint_ticket=ticket)
 
             class CancelAfterRetries(threading.Event):
                 def __init__(self):
@@ -216,7 +219,7 @@ class LargeProjectStabilityTests(unittest.TestCase):
                 "SELECT complete,resume_key FROM index_state"
             ).fetchone()
             self.assertEqual(state["complete"], 0)
-            self.assertIn('"failures":3', state["resume_key"])
+            self.assertIn('"failures":0', state["resume_key"])
             database.close()
 
     def test_large_explicit_retry_selection_avoids_sqlite_variable_limit(self):

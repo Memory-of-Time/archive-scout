@@ -168,6 +168,7 @@ class ErrorRun:
         if not self.enabled:
             return self
         from .downloads.diagnostics import build_fingerprint
+        from .build_info import build_provenance
         from .downloads.watchdog import OwnerWatchdog
 
         parent = self.root / 'errors'
@@ -178,7 +179,8 @@ class ErrorRun:
             latest = parent / 'latest-run.json'
             name = _next_run_name(latest)
             self.run_info = {'format': _RUN_FORMAT, 'diagnostic_run_id': name,
-                             'build_id': self.build, 'started_at': utc_now(), 'app_version': VERSION,
+                             'build_id': self.build, 'build_provenance': build_provenance(),
+                             'started_at': utc_now(), 'app_version': VERSION,
                              'schema_version': SCHEMA_VERSION,
                              'requested_mode': self.requested_mode, 'effective_mode': self.mode}
             directory = parent / name
@@ -243,12 +245,30 @@ class ErrorRun:
         text = _CREDENTIAL.sub(r'\1[redacted]', text)
         return text[:1400]
 
+    def _pause_details(self, pause):
+        if not isinstance(pause, dict):
+            return None
+        fields = ('incident_id', 'started_monotonic', 'ended_monotonic',
+                  'started_at_epoch', 'ended_at_epoch', 'seconds', 'wall_seconds', 'kind', 'notice')
+        return {key: value if isinstance(value, (int, float)) else self.safe_text(value)[:300]
+                for key in fields if (value := pause.get(key)) is not None}
+
     def exception_details(self, exc):
         from .network.transports import exception_chain
 
         causes = []
         evidence = {}
+        turn_id = None
+        pause = None
+        proven_unsent = None
         for error in exception_chain(exc):
+            turn_id = turn_id or getattr(error, "turn_id", None)
+            pause = pause or self._pause_details(getattr(error, "pause", None))
+            proof = getattr(error, "proven_no_request_sent", None)
+            if proven_unsent is None and type(proof) is bool:
+                # The outer aggregate is authoritative. One unsent backend
+                # failure does not prove an entire multi-backend turn unsent.
+                proven_unsent = proof
             details = {'type': type(error).__name__, 'message': self.safe_text(error)[:500]}
             if isinstance(error, OSError) and getattr(error, 'scout_file_stage', None):
                 details['file_stage'] = self.safe_text(error.scout_file_stage)[:32]
@@ -262,6 +282,12 @@ class ErrorRun:
                 for key, value in getattr(error, name, {}).items():
                     evidence.setdefault(key, value)
         result = {'exception_type': type(exc).__name__, 'exception_chain': causes}
+        if turn_id:
+            result['turn_id'] = self.safe_text(turn_id)[:64]
+        if pause:
+            result['process_pause'] = pause
+        if proven_unsent is not None:
+            result['proven_no_request_sent'] = proven_unsent
         retained = {}
         for key in ('response_status', 'raw_bytes_received', 'decoded_bytes_received', 'received_sha256',
                     'expected_cdx_digest', 'actual_candidate_digest', 'content_encoding'):
@@ -293,6 +319,8 @@ class ErrorRun:
         for name in ('digest', 'mimetype', 'download_attempts', 'state'):
             if name in row.keys() and row[name] is not None:
                 data[name] = row[name] if type(row[name]) is int else self.safe_text(row[name])[:100]
+        if 'turn_id' in row.keys():
+            data['turn_id'] = self.safe_text(row['turn_id'])[:64]
         if 'replay_retry_variant' in row.keys():
             data['replay_retry_variant'] = row['replay_retry_variant']
         if getattr(exc, 'source', None) and getattr(exc, 'destination', None):
@@ -300,11 +328,15 @@ class ErrorRun:
         self.record('failures', kind + '_capture_outcome', data, group=(category, url['original_host']))
 
     def backend_failure(self, url, actual_url, backend, phase, exc, elapsed, status, *, probe, expected_digest,
-                        dial_target, connected_peer):
+                        dial_target, connected_peer, turn_id=None, interruption=None):
         data = request_identity(url)
         data.update(backend=backend, phase=phase, backend_seconds=round(elapsed, 3), recovery_probe=probe,
                     response_status=status, attempted_url=safe_url(actual_url),
                     attempted_endpoint=endpoint_details(actual_url), **self.exception_details(exc))
+        if turn_id:
+            data['turn_id'] = self.safe_text(turn_id)[:64]
+        if interruption:
+            data['process_pause'] = self._pause_details(interruption)
         if dial_target is not None:
             data['dial_target'] = dial_target
         if connected_peer is not None:
@@ -384,7 +416,8 @@ class ErrorRun:
             if len(line) > self.RECORD_LIMIT:
                 minimal = {k: v for k, v in record.items() if k in {
                     'event', 'observed_at', 'elapsed_seconds', 'operation_run_id', 'capture_id',
-                    'media_capture_id', 'capture_timestamp', 'error_id', 'category', 'backend', 'phase', 'original_host'}}
+                    'media_capture_id', 'capture_timestamp', 'error_id', 'category', 'backend', 'phase', 'original_host',
+                    'turn_id', 'process_pause', 'proven_no_request_sent'}}
                 line = json.dumps({**minimal, 'detail_too_large': True}, ensure_ascii=True).encode('ascii') + b'\n'
             chunks.append(line)
         path = self.directory / (stream + '.jsonl')

@@ -24,8 +24,10 @@ from ..network.transports import (exception_chain, IncompleteRepresentationError
                                   is_transport_pool_timeout, is_transport_connection_failure)
 from ..site_status import host_from_url, site_issue_message
 from ..utils import utc_now
-from .client import HttpClient, MalformedCDXResponse, PermanentRequestError, RateLimitDeferred, TransientRequestError, is_timeout_error, request_cdx_rows, request_cdx_json_payload, summarize_cdx_error
+from .client import HttpClient, MalformedCDXResponse, PermanentRequestError, RateLimitDeferred, TransientRequestError, is_timeout_error, request_cdx_rows, request_cdx_json_rows, request_cdx_json_payload, summarize_cdx_error
 from .scheduler import TargetQueue
+from .endpoint_health import EndpointHealth, EndpointAdmissionDeferred
+from .count_capability import CountCapabilityCache
 from .parallel import PageFetchResult, effective_page_workers, memory_limited_page_workers, iter_cdx_pages
 from .parameters import (
     build_cdx_params,
@@ -52,6 +54,11 @@ PAGED_PAGE_FAILURE_LIMIT = 5
 GATEWAY_504_SPLIT_AFTER = 2
 GATEWAY_504_MAX_SPLITS_WITHOUT_RESPONSE = 5
 GATEWAY_504_MIN_WINDOW_DAYS = 28
+SERVER_STALL_REVISITS = 3
+
+
+def _server_stall_revisit_delay(config, revisit):
+    return config.network.retry_max_seconds * revisit
 
 
 @dataclass(slots=True)
@@ -73,6 +80,11 @@ class PendingWindow:
     gateway_504_failures: int = 0
     verifying_pages: bool = False
     transport_retry: bool = False
+    server_stall_retry: bool = False
+    resume_endpoint: str = ""
+    unattributed_resume_key: str | None = None
+    numbered_pages_committed: bool = False
+    count_unusable: bool = False
 
     def bind_page_count(self, count: int, layout: str) -> None:
         self.page_count = count
@@ -171,6 +183,11 @@ def encode_plan(plan: IndexPlan) -> str | None:
                 "gateway_504_failures": int(item.gateway_504_failures),
                 "verifying_pages": item.verifying_pages,
                 "transport_retry": item.transport_retry,
+                "server_stall_retry": item.server_stall_retry,
+                "resume_endpoint": item.resume_endpoint,
+                "unattributed_resume_key": item.unattributed_resume_key,
+                "numbered_pages_committed": item.numbered_pages_committed,
+                "count_unusable": item.count_unusable,
                 "page_size": int(item.page_size),
                 "strategy": item.strategy,
                 "page": int(item.page),
@@ -197,7 +214,7 @@ def decode_plan(value: str | None, default_windows: list[tuple[str, str]]) -> In
         try:
             payload = json.loads(value)
             version = int(payload.get("version", 1))
-            if version in {2, 3, 4, 5}:
+            if version in {2, 3, 4, 5, 6}:
                 pending: list[PendingWindow] = []
                 for raw in payload.get("pending") or []:
                     start = str(raw["start"])
@@ -221,6 +238,11 @@ def decode_plan(value: str | None, default_windows: list[tuple[str, str]]) -> In
                             gateway_504_failures=max(0, int(raw.get("gateway_504_failures", 0))),
                             verifying_pages=bool(raw.get("verifying_pages")),
                             transport_retry=bool(raw.get("transport_retry")),
+                            server_stall_retry=bool(raw.get("server_stall_retry")),
+                            resume_endpoint=str(raw.get("resume_endpoint") or ""),
+                            unattributed_resume_key=(str(raw["unattributed_resume_key"]) if raw.get("unattributed_resume_key") else None),
+                            numbered_pages_committed=bool(raw.get("numbered_pages_committed")),
+                            count_unusable=bool(raw.get("count_unusable")),
                             page_size=max(0, int(raw.get("page_size", 0))),
                             strategy=str(raw.get("strategy") or "auto"),
                             page=max(0, int(raw.get("page", 0))),
@@ -719,7 +741,10 @@ def _record_network_event(database: sqlite3.Connection, stage: str, message: str
             safe_details = {key: run.safe_text(value) if isinstance(value, str) else value
                             for key, value in (details or {}).items()
                             if key in {'window_start', 'window_end', 'window', 'target', 'strategy',
-                                       'failures', 'page', 'page_count', 'retry_pages', 'streak'}}
+                                       'failures', 'page', 'page_count', 'retry_pages', 'streak',
+                                       'category', 'windows', 'endpoint_origin', 'endpoint_open',
+                                       'endpoint_probe_in_flight', 'endpoint_retry_seconds',
+                                       'endpoint_incidents', 'endpoint_setup_failures', 'endpoint_probes'}}
             run.record('failures', 'index_event', {'stage': stage, 'message': run.safe_text(message),
                        'details': safe_details}, group=(stage,))
         except Exception:
@@ -752,6 +777,10 @@ def _defer_transient_window(
     index_target: str = "",
 ) -> int:
     current.transport_retry = _temporary_index_failure(exc)
+    current.server_stall_retry = bool(not getattr(exc, "connection_failed", False) and (
+        getattr(exc, "timed_out", False) or getattr(exc, "status", None) == 504 or any(
+            isinstance(normalize_transport_error(item), IncompleteRepresentationError)
+            for item in exception_chain(exc))))
     current.failures += 1
     # Durable eligibility survives Stop, process exit, and project relocation.
     current.next_eligible_at = time.time() + transient_backoff(config,current.failures)
@@ -866,12 +895,12 @@ def _client_for_config(
     return HttpClient(
         limiter,
         1,
-        min(max(config.read_timeout, 30.0), 120.0),
+        min(max(config.read_timeout, 30.0), 180.0),
         config.user_agent,
         stop_event,
         retry_callback=on_retry,
         connect_timeout=min(max(config.connect_timeout, 5.0), 15.0),
-        read_timeout=min(max(config.read_timeout, 30.0), 120.0),
+        read_timeout=min(max(config.read_timeout, 30.0), 180.0),
         pool_size=network.cdx_workers,
         host_gate=host_gate,
         rate_limit_attempts=config.rate_limit_attempts or 3,
@@ -879,6 +908,9 @@ def _client_for_config(
         network_backend=network.backend,
         trust_environment=network.trust_environment,
         network_callback=on_network,
+        coordinated_connection_recovery=network.coordinated_connection_recovery,
+        connection_failure_threshold=network.connection_failure_pause_threshold,
+        connection_retry_seconds=network.connection_retry_seconds,
     )
 
 
@@ -1125,6 +1157,7 @@ def _request_paged_batch(
     consume_success: Callable[[PageFetchResult], None] | None = None,
     completed_pages: set[int] | Callable[[list[int]], set[int]] | None = None,
     deadline: float | None = None,
+    endpoint_health=None,
 ) -> PagedBatch:
     endpoints = cdx_paged_endpoints(config)
     network = config.network.normalized()
@@ -1173,7 +1206,7 @@ def _request_paged_batch(
         max_bytes=body_limit,
         prefer_text=False,
         json_only=True,
-        deadline=deadline,
+        deadline=deadline, endpoint_health=endpoint_health,
     ):
         if result.succeeded and consume_success is not None:
             consume_success(result)
@@ -1191,10 +1224,18 @@ def _request_paged_batch(
             current.page_failures.pop(result.page, None)
         else:
             retry_set.add(result.page)
-            current.page_failures[result.page] = current.page_failures.get(result.page, 0) + 1
+            if not getattr(result.error, "connection_failed", False):
+                current.page_failures[result.page] = current.page_failures.get(result.page, 0) + 1
     current.retry_pages = sorted(retry_set)
     finished = current.page >= current.page_count and not current.retry_pages
     return PagedBatch(results, pages, finished)
+
+
+class ResumePage(tuple):
+    def __new__(cls, rows, finished, resume_key, endpoint):
+        item = super().__new__(cls, (rows, finished, resume_key))
+        item.endpoint = endpoint
+        return item
 
 
 def _request_resume(
@@ -1205,25 +1246,44 @@ def _request_resume(
 ) -> tuple[list[tuple[str, str, str, str, str, str]], bool, str | None]:
     # Read the next cursor, but do not advance it before the rows are durable.
     page_size = current.page_size or config.page_size
+    configured = cdx_endpoints(config)
+    if current.resume_key and current.resume_endpoint:
+        from ..constants import CDX_URL, CDX_TIMEMAP_JSON_URL, CDX_TIMEMAP_URL
+        if current.resume_endpoint not in {CDX_URL, CDX_TIMEMAP_JSON_URL, CDX_TIMEMAP_URL}:
+            raise MalformedCDXResponse("Saved CDX cursor has an unrecognized issuer; checkpoint retained", splittable=False)
+        endpoint = current.resume_endpoint
+    else:
+        order = getattr(client, "_ordered_endpoints", None)
+        endpoint = (order(configured) if callable(order) and hasattr(client, "endpoint_lock") else configured)[0]
+    # Choose one path for this logical turn. Retry ownership stays with the
+    # scheduler; an opaque key is never presented to another service path.
+    endpoints = (endpoint,)
     result = request_cdx_rows(
         client,
-        cdx_endpoints(config),
+        endpoints,
         build_cdx_params(config, target, current.start, current.end, current.resume_key, page_size=page_size),
         max_bytes=cdx_response_budget(page_size),
         prefer_text=True,
     )
+    if getattr(result, "empty_text_body", False):
+        # A blank text 200 is ambiguous: it can be a proxy/server truncation.
+        # Ask the same issuer for native JSON once; [] or a valid header-only
+        # response is explicit empty membership, malformed/blank JSON is not.
+        result = request_cdx_json_rows(client, endpoints,
+            build_cdx_params(config, target, current.start, current.end, current.resume_key, page_size=page_size),
+            max_bytes=cdx_response_budget(page_size))
     rows, next_resume = result.rows, result.resume_key
     if next_resume:
         if next_resume == current.resume_key:
             raise TransientRequestError("CDX returned the same resume key twice", splittable=True)
-        return rows, False, next_resume
+        return ResumePage(rows, False, next_resume, endpoint)
     # If the service returned exactly a full requested page but omitted the
     # resume token, exhaustion and a clean-prefix truncation look identical.
     # Confirm once through alternate serialization, never silently advance a
     # checkpoint whose continuation evidence is contradictory.
     if len(rows) >= page_size and isinstance(client, HttpClient):
         confirmation = request_cdx_rows(
-            client, cdx_endpoints(config),
+            client, endpoints,
             build_cdx_params(config, target, current.start, current.end,
                              current.resume_key, page_size=page_size + 1),
             max_bytes=cdx_response_budget(page_size + 1), prefer_text=False,
@@ -1232,12 +1292,12 @@ def _request_resume(
             # The alternate response supplied the missing continuation. Accept
             # its complete rows and cursor together, rather than rejecting the
             # very evidence needed to leave this page.
-            return confirmation.rows, False, confirmation.resume_key
+            return ResumePage(confirmation.rows, False, confirmation.resume_key, endpoint)
         if confirmation.resume_key or confirmation.rows != rows:
             raise MalformedCDXResponse(
                 "Full-sized CDX page had no continuation token and alternate "
                 "serialization did not confirm terminal membership", splittable=False)
-    return rows, True, None
+    return ResumePage(rows, True, None, endpoint)
 
 
 def _paged_failure_error(failures: list[PageFetchResult]) -> BaseException:
@@ -1287,6 +1347,25 @@ def index_archive(
 ) -> bool:
     config = config.normalized()
     client = _client_for_config(config, stop_event, callback)
+    cache_row = database.execute("SELECT value FROM project_meta WHERE key=?", (CountCapabilityCache.META_KEY,)).fetchone()
+    try:
+        cached_counts = json.loads(cache_row[0]) if cache_row else {}
+        if not isinstance(cached_counts, dict):
+            cached_counts = {}
+    except (TypeError, ValueError):
+        cached_counts = {}
+    count_cache = CountCapabilityCache(cached_counts)
+    client.count_capability_cache = count_cache
+    count_cache_saved = count_cache.serialized()
+    network = config.network.normalized()
+    endpoint_health = EndpointHealth(cdx_endpoints(config)[0],
+        threshold=network.connection_failure_pause_threshold,
+        retry_seconds=network.connection_retry_seconds,
+        route="environment" if network.trust_environment else "direct")
+    last_endpoint_incident = 0
+    rows_received = 0
+    rows_stored = 0
+    strategy_transitions = 0
     if not has_cdx_collapse(config):
         emit(callback, ProgressEvent("index", "Warning: no CDX collapse is selected. Every archived snapshot may be returned."))
 
@@ -1349,9 +1428,21 @@ def index_archive(
         when = datetime.fromtimestamp(time.time() + seconds, timezone.utc).isoformat(timespec="seconds")
         emit(callback, ProgressEvent("index_retry", f"Waiting for the next eligible domain at {when}.",
                                      detail={"next_retry_utc": when}))
-    task_queue = TargetQueue(database, config, new_tasks(), workers, stop_event, waiting_for_retry)
+    task_queue = TargetQueue(database, config, new_tasks(), workers, stop_event, waiting_for_retry, endpoint_health)
     fetch_count = partial(_fetch_window_count, stop_event=stop_event)
     last_status = float("-inf")
+
+    def transport_counters():
+        snapshotter = getattr(getattr(client, "transport", None), "snapshot", None)
+        try:
+            transport_state = snapshotter() if callable(snapshotter) else {}
+            if not isinstance(transport_state, dict):
+                transport_state = {}
+        except Exception:
+            transport_state = {}
+        return {name: transport_state[name] for name in
+            ("physical_request_calls", "physical_backend_attempts", "response_headers_received", "request_counter_semantics")
+            if name in transport_state}
 
     def queue_status():
         nonlocal last_status
@@ -1361,15 +1452,24 @@ def index_archive(
         last_status = now
         left = unfinished_targets
         deferred_count = task_queue.deferred_targets
-        cooling = task_queue.cooling
+        counts = task_queue.counts()
+        cooling = counts["queued_cooling"]
         retrying = task_queue.retrying
+        physical = transport_counters()
         emit(callback, ProgressEvent('index_status',
             f"Indexing queue: {left:,} target(s) remain for completion checks; "
-            f"{retrying:,} retrying, {cooling:,} cooling, "
-            f"{deferred_count:,} deferred with checkpoints retained. "
+            f"queued windows: {counts['queued_due_now']:,} ready, {cooling:,} cooling, "
+            f"{counts['endpoint_waiting']:,} waiting for endpoint recovery; "
+            f"{retrying:,} have failed attempts (overlapping window subset). "
+            f"{deferred_count:,} target(s) deferred with checkpoints retained. "
             "Capture downloads are a separate phase.",
             detail={'unfinished_targets': left, 'retrying_targets': retrying,
-                    'cooling_targets': cooling, 'deferred_targets': deferred_count}))
+                    'cooling_targets': cooling, 'deferred_targets': deferred_count,
+                    'verified_complete_targets': len(config.targets) - left,
+                    'selected_targets': len(config.targets),
+                    'rows_received': rows_received, 'rows_stored': rows_stored,
+                    'strategy_transitions': strategy_transitions,
+                    **counts, **endpoint_health.snapshot(), **physical}))
 
     def task_complete(target):
         nonlocal unfinished_targets
@@ -1480,6 +1580,20 @@ def index_archive(
             seen = int(state["seen"] or 0) if state else 0
             error_id = int(state["error_id"]) if state and state["error_id"] else None
             plan = decode_plan(state_plan, default_windows)
+            unknown_cursors = [window for window in plan.pending if window.resume_key and not window.resume_endpoint]
+            if unknown_cursors:
+                with database:
+                    for window in unknown_cursors:
+                        window.unattributed_resume_key = window.resume_key
+                        window.resume_key = None
+                        window.strategy = "resume"
+                        window.pagination_supported = False
+                        window.next_eligible_at = 0.0
+                    persist_task_state(encode_plan(plan), False, seen, error_id)
+                    record_recovery_event(database, "index", "cursor_issuer_reverification",
+                        "Legacy CDX cursor issuer is unknown; retained its token and committed rows and restarted only its saved date window for verification.",
+                        details={"target": target, "windows": len(unknown_cursors)})
+                emit(callback, ProgressEvent("index", f"{target}: verifying {len(unknown_cursors)} legacy window(s) whose cursor issuer was not recorded; existing captures retained.", detail={"retain_notice": True}))
             if state and state["terminal_method"] == "legacy_review" and not state_plan:
                 for inherited in plan.pending:
                     inherited.strategy = "resume"
@@ -1521,7 +1635,7 @@ def index_archive(
             elif collapsed and seen and len(plan.pending) >= 8:
                 emit(callback, ProgressEvent("index", "Existing fragmented collapsed CDX checkpoint retained: "
                     "automatic reassembly could change which timestamp represents a URL."))
-            counted_complete, counted_extra, attempts, active_seconds, saved_cursors = task_queue.recall(error_prefix)
+            counted_complete, counted_extra, attempts, active_seconds, saved_cursors, request_wall, stall_revisits = task_queue.recall(error_prefix)
             cursor_histories = {}
             for left, right, tokens in saved_cursors:
                 history = CursorHistory()
@@ -1534,12 +1648,18 @@ def index_archive(
             retry_budget.attempts = attempts
             retry_budget.elapsed = active_seconds
             retry_budget.active = bool(attempts)
+            retry_budget.request_wall_seconds = request_wall
+            retry_budget.stall_revisits = stall_revisits
             expired = False
             while plan.pending:
                 if (retry_budget.exhausted and plan.pending[0].transport_retry
-                        and target_config.network.persistent_retries and not target_config.skip_slow_index_targets):
+                        and target_config.network.persistent_retries and not target_config.skip_slow_index_targets
+                        and (not plan.pending[0].server_stall_retry or retry_budget.stall_revisits < SERVER_STALL_REVISITS)):
                     waiting = plan.pending[0]
                     delay = transient_backoff(target_config, waiting.failures)
+                    if waiting.server_stall_retry:
+                        retry_budget.stall_revisits += 1
+                        delay = max(delay, _server_stall_revisit_delay(target_config, retry_budget.stall_revisits))
                     waiting.next_eligible_at = max(waiting.next_eligible_at, time.time() + delay)
                     with database:
                         persist_task_state(encode_plan(plan), False, seen, error_id)
@@ -1550,10 +1670,14 @@ def index_archive(
                     with database:
                         previous_error = database.execute('SELECT http_status,message FROM errors WHERE id=?',
                                                           (error_id,)).fetchone() if error_id else None
-                        detail = retry_budget.details()
-                        error_id = scope_error(database, 'index', 'retry_budget_exhausted',
+                        detail = {**retry_budget.details(), "owner_seconds": retry_budget._elapsed(),
+                                  "request_wall_seconds": retry_budget.request_wall_seconds,
+                                  "server_stall_revisits": retry_budget.stall_revisits}
+                        error_id = scope_error(database, 'index',
+                            'server_stall' if plan.pending[0].server_stall_retry else 'retry_budget_exhausted',
                             f"{target}: {detail['attempts_without_progress']}/{detail['attempt_limit']} attempts "
-                            f"without progress; {detail['active_no_progress_seconds']:.1f}s active recovery time "
+                            f"without progress; {detail['owner_seconds']:.1f}s owner processing, "
+                            f"{detail['request_wall_seconds']:.1f}s request wall time "
                             "(time queued behind other targets excluded). Last failure: "
                             + (str(previous_error[1])[:1200] if previous_error else 'no verified response'),
                             http_status=previous_error[0] if previous_error else None, retryable=True)
@@ -1587,15 +1711,15 @@ def index_archive(
                         break
                     raise Stopped
                 current = plan.pending[0]
+                if response is None and not endpoint_health.can_admit():
+                    with database:
+                        persist_task_state(encode_plan(plan), False, seen, error_id)
+                    task_queue.append(task, -1.0)
+                    break
                 remaining = current.next_eligible_at - time.time()
                 if remaining > 0:
-                    if task_queue:
-                        task_queue.append(task, time.monotonic() + remaining)
-                        break
-                    stop_event.wait(min(1.0,remaining))
-                    if stop_event.is_set():
-                        raise Stopped
-                    continue
+                    task_queue.append(task, time.monotonic() + remaining)
+                    break
                 requests_this_turn += 1
                 _resolve_strategy(current, target_config, target)
                 label = window_label(current.start, current.end)
@@ -1640,12 +1764,19 @@ def index_archive(
                         task_queue.submit(task, client, fetch_count if needs_count else _request_resume, current)
                     break
                 request_started = response[1] if response else time.monotonic()
+                request_on_owner = response is None
+                request_was_paged = current.strategy == "paged" and not needs_count
+                request_seconds = 0.0
                 retry_budget.attempted()
+                task_queue.last_request_seconds = 0.0
                 try:
-                    if needs_count and response is not None:
-                        future, _ = response
-                        response = None
-                        count = future.result()
+                    if needs_count:
+                        if response is not None:
+                            future, _ = response
+                            response = None
+                            count = task_queue.result(future)
+                        else:
+                            count = task_queue.request(task, client, fetch_count, current)
                         layout = cdx_layout_signature(target_config, current.start, current.end, "paged", current.page_blocks)
                         current.bind_page_count(count, layout)
                         with database:
@@ -1672,7 +1803,7 @@ def index_archive(
                                 (*ledger_key, *pages))}
 
                         def store_completed_page(result: PageFetchResult) -> None:
-                            nonlocal received, changed, write_seconds, batch_pages_done, last_page_progress, seen
+                            nonlocal received, changed, write_seconds, batch_pages_done, last_page_progress, seen, rows_received, rows_stored
                             if result.resume_key is not None:
                                 # A numbered page that advertises additional work
                                 # cannot be committed as a terminal page.  Do not
@@ -1692,7 +1823,8 @@ def index_archive(
                             # transaction: after a power loss the page is either
                             # wholly eligible for retry or already known complete.
                             with database:
-                                changed += upsert_captures(database, result.rows, target_id, signature)
+                                page_changed = upsert_captures(database, result.rows, target_id, signature)
+                                changed += page_changed
                                 if excluded_hosts:
                                     record_recovery_event(database, "index", "cdx_adjacent_host_excluded",
                                         f"{target} {label}: discarded {excluded_hosts} adjacent out-of-scope host rows from CDX page {result.page}",
@@ -1707,7 +1839,11 @@ def index_archive(
                                 )
                                 database.execute("UPDATE errors SET resolved=1,last_seen=? WHERE index_scope=? AND resolved=0",
                                     (utc_now(), page_error_prefix + str(result.page)))
+                            rows_received += page_received
+                            rows_stored += page_changed
+                            current.numbered_pages_committed = True
                             retry_budget.progress()
+                            retry_budget.stall_revisits = 0
                             write_seconds += time.monotonic() - write_started
                             received += page_received
                             seen += page_received
@@ -1737,12 +1873,21 @@ def index_archive(
                             client, target_config, target, current, stop_event, store_completed_page, committed_candidates,
                             deadline=(turn_started + budget_limit - scoped_time)
                                 if budget_limit is not None else None,
+                            endpoint_health=endpoint_health,
                         )
                         request_seconds = max(0.0, time.monotonic() - request_started - write_seconds)
+                        task_queue.last_request_seconds = sum(item.elapsed for item in batch.results)
+                        task_queue.request_wall_seconds += task_queue.last_request_seconds
+                        for item in batch.results:
+                            outcome = ("connection_failed" if getattr(item.error, "connection_failed", False)
+                                       else "failed" if item.error is not None else "answered")
+                            task_queue.logical_turns[outcome] += 1
                         successes = batch.successful
                         failures = batch.failed
                         with database:
                             for failure in failures:
+                                if getattr(failure.error, "connection_failed", False):
+                                    continue
                                 record_error(database, "index", "timemap_page_failure",
                                     f"{target} {label}, page {failure.page}: {failure.error}",
                                     http_status=getattr(failure.error, "status", None),
@@ -1762,9 +1907,11 @@ def index_archive(
                                     batch.finished = False
                                 elif target_config.network.index_strategy == "auto" or current.page_count == 0:
                                     retry_budget.progress()
+                                    current.numbered_pages_committed = current.numbered_pages_committed or current.page_count > 0
                                     plan.pending[0] = PendingWindow(
                                         current.start, current.end, strategy="resume", pagination_supported=False,
-                                        verifying_pages=True, page_size=min(5000, current.page_size or target_config.page_size))
+                                        verifying_pages=True, numbered_pages_committed=current.numbered_pages_committed,
+                                        page_size=min(5000, current.page_size or target_config.page_size))
                                 else:
                                     retry_budget.progress()
                                     terminal_method = "paged"
@@ -1872,20 +2019,20 @@ def index_archive(
                         error_id = _defer_transient_window(
                             target_config, database, plan, current, persist_task_state, seen, error_id,
                             failure_exc, callback, completed_windows, total_windows, stop_event,
-                            yield_to_other_tasks=bool(task_queue) or retry_budget.exhausted, index_scope=active_error_scope(), index_target=target,
+                            yield_to_other_tasks=True, index_scope=active_error_scope(), index_target=target,
                         )
-                        if task_queue:
-                            task_queue.append(task, time.monotonic() + transient_backoff(target_config, current.failures))
-                            break
-                        continue
+                        task_queue.append(task, 0.0 if retry_budget.exhausted else time.monotonic() + transient_backoff(target_config, current.failures))
+                        break
 
                     if response is None:
-                        rows, finished, next_cursor = _request_resume(client, target_config, target, current)
+                        page_result = task_queue.request(task, client, _request_resume, current)
                     else:
                         future, _ = response
                         response = None
-                        rows, finished, next_cursor = future.result()
+                        page_result = task_queue.result(future)
                         del future
+                    rows, finished, next_cursor = page_result
+                    response_endpoint = getattr(page_result, "endpoint", "")
                     history_key = (current.start, current.end)
                     history = cursor_histories.setdefault(history_key, CursorHistory())
                     history.check(next_cursor)
@@ -1905,7 +2052,9 @@ def index_archive(
                     # or commit fails. Otherwise an error handler might persist a
                     # cursor that skips an uncommitted CDX response.
                     old_seen, old_cursor = seen, current.resume_key
+                    old_endpoint = current.resume_endpoint
                     old_failures, old_completed = current.failures, plan.completed
+                    old_transport_retry, old_stall_retry = current.transport_retry, current.server_stall_retry
                     old_gateway_count = current.gateway_504_failures
                     old_gateway_budget = plan.gateway_splits_without_response
                     old_completed_windows, old_error_id = completed_windows, error_id
@@ -1918,12 +2067,16 @@ def index_archive(
                             seen += received
                             current.failures = 0
                             current.transport_retry = False
+                            current.server_stall_retry = False
                             current.gateway_504_failures = 0
                             plan.gateway_splits_without_response = 0
                             if next_cursor is not None:
                                 current.resume_key = next_cursor
+                                current.resume_endpoint = response_endpoint
                             if finished:
-                                terminal_method = "paged_then_resume" if current.verifying_pages else "resume"
+                                terminal_method = ("paged_then_resume" if current.numbered_pages_committed else
+                                    "resume_after_invalid_count" if current.count_unusable else
+                                    "resume_reverified" if current.verifying_pages or current.unattributed_resume_key else "resume")
                                 plan.pending.pop(0)
                                 plan.completed += 1
                                 completed_windows += 1
@@ -1940,17 +2093,22 @@ def index_archive(
                         commit_seconds = time.monotonic() - write_started - upsert_seconds - checkpoint_seconds
                     except BaseException:
                         seen, current.resume_key = old_seen, old_cursor
+                        current.resume_endpoint = old_endpoint
                         current.failures, plan.completed = old_failures, old_completed
+                        current.transport_retry, current.server_stall_retry = old_transport_retry, old_stall_retry
                         current.gateway_504_failures = old_gateway_count
                         plan.gateway_splits_without_response = old_gateway_budget
                         completed_windows, error_id = old_completed_windows, old_error_id
                         if finished and (not plan.pending or plan.pending[0] is not current):
                             plan.pending.insert(0, current)
                         raise
+                    rows_received += received
+                    rows_stored += changed
                     history.committed(next_cursor)
                     if finished:
                         cursor_histories.pop(history_key, None)
                     retry_budget.progress()
+                    retry_budget.stall_revisits = 0
                     write_seconds = time.monotonic() - write_started
                     emit(
                         callback,
@@ -1984,75 +2142,59 @@ def index_archive(
                     error_id = _defer_transient_window(
                         target_config, database, plan, current, persist_task_state, seen, error_id,
                         exc, callback, completed_windows, total_windows, stop_event,
-                        yield_to_other_tasks=bool(task_queue) or retry_budget.exhausted, index_scope=active_error_scope(), index_target=target,
+                        yield_to_other_tasks=True, index_scope=active_error_scope(), index_target=target,
                     )
-                    if task_queue:
-                        task_queue.append(task, time.monotonic() + transient_backoff(target_config, current.failures))
-                        break
+                    task_queue.append(task, 0.0 if retry_budget.exhausted else time.monotonic() + transient_backoff(target_config, current.failures))
+                    break
+                except EndpointAdmissionDeferred:
+                    retry_budget.attempts = max(0, retry_budget.attempts - 1)
+                    task_queue.append(task, -1.0)
+                    break
                 except TransientRequestError as exc:
                     if isinstance(exc, InvalidPageCount) and current.strategy == "paged":
+                        strategy_transitions += 1
+                        retry_budget.attempts = max(0, retry_budget.attempts - 1)
+                        current.count_unusable = True
                         current.strategy = "resume"
                         current.verifying_pages = True
                         current.pagination_supported = False
                         current.page_size = min(5000, current.page_size or target_config.page_size)
                         with database:
                             persist_task_state(encode_plan(plan), False, seen, error_id)
+                            cached_value = count_cache.serialized()
+                            if cached_value != count_cache_saved:
+                                database.execute("INSERT OR REPLACE INTO project_meta(key,value) VALUES(?,?)", (CountCapabilityCache.META_KEY, cached_value))
+                                count_cache_saved = cached_value
                             record_recovery_event(database, "index", "invalid_page_count", str(exc),
                                                   details={"target": target, "start": current.start, "end": current.end})
                         continue
                     if _recover_with_numbered_pages(target_config, database, current, exc,
                             lambda: persist_task_state(encode_plan(plan), False, seen, error_id)):
                         retry_budget.progress()
+                        strategy_transitions += 1
                         emit(callback, ProgressEvent("index",
                             f"{target} {label}: initial CDX request stalled; saved a numbered-page plan for parallel indexing. "
                             "Date range and filters retained; no committed cursor changed.",
                             completed_windows, total_windows, {"retain_notice": True}))
                         continue
                     if exc.connection_failed:
-                        current.gateway_504_failures = 0
-                        current.transport_retry = True
-                        connection_failure_streak += 1
-                        current.failures += 1
-                        network = target_config.network.normalized()
-                        current.next_eligible_at = time.time() + min(60.0,max(2.0,network.connection_retry_seconds)
-                            * (2 ** min(5,max(0,connection_failure_streak-1))))
-                        with database:
-                            error_id = scope_error(
-                                database,
-                                "index",
-                                "wayback_connection_unavailable",
-                                f"{target} {label}: {exc}",
-                                retryable=True,
-                            )
-                            _record_network_event(
-                                database,
-                                "connection",
-                                str(exc),
-                                {"streak": connection_failure_streak, "target": target, "window": label},
-                            )
-                            persist_task_state(encode_plan(plan), False, seen, error_id)
-                        # Preserve the saved checkpoint and retry autonomously. A
-                        # user Stop still interrupts waits immediately.
-                        wait_seconds = min(60.0, max(2.0, network.connection_retry_seconds)
-                                           * (2 ** min(5, max(0, connection_failure_streak - 1))))
-                        emit(
-                            callback,
-                            ProgressEvent(
-                                "network",
-                                f"Wayback connection setup failed. Retrying the same saved request in {wait_seconds:.1f}s "
-                                f"({connection_failure_streak}/{network.connection_failure_pause_threshold})…",
-                                completed_windows,
-                                total_windows,
-                            ),
-                        )
-                        if task_queue:
-                            task_queue.append(task, time.monotonic() + min(60.0, wait_seconds))
-                            break
-                        stop_event.wait(retry_budget.wait_seconds(wait_seconds) if not retry_budget.exhausted else 0)
-                        if stop_event.is_set():
-                            raise Stopped
+                        # The failed physical route is shared by every archived
+                        # domain. Keep its exact task eligible and refund only
+                        # this setup turn; do not create per-target failure rows.
+                        retry_budget.attempts = max(0, retry_budget.attempts - 1)
                         current.next_eligible_at = 0.0
-                        continue
+                        with database:
+                            persist_task_state(encode_plan(plan), False, seen, error_id)
+                            if endpoint_health.incidents > last_endpoint_incident:
+                                last_endpoint_incident = endpoint_health.incidents
+                                _record_network_event(database, "connection", "CDX endpoint setup outage; admission paused for one recovery probe", endpoint_health.snapshot())
+                        emit(callback, ProgressEvent("network",
+                            "CDX connection setup failed; saved cursor retained without charging the target retry budget. "
+                            + (f"One endpoint probe is due in {endpoint_health.wait_seconds():.1f}s."
+                               if endpoint_health.open else "Retrying this request under the shared pacer."),
+                            completed_windows, total_windows, endpoint_health.snapshot()))
+                        task_queue.append(task, -1.0)
+                        break
                     if _maybe_subdivide_persistent_gateway_504(
                         database, plan, current, exc, persist_task_state, seen, error_id,
                         callback, completed_windows, total_windows,
@@ -2084,12 +2226,10 @@ def index_archive(
                         error_id = _defer_transient_window(
                             target_config, database, plan, current, persist_task_state,
                             seen, error_id, exc, callback, completed_windows,
-                            total_windows, stop_event, yield_to_other_tasks=bool(task_queue) or retry_budget.exhausted, index_scope=active_error_scope(), index_target=target,
+                            total_windows, stop_event, yield_to_other_tasks=True, index_scope=active_error_scope(), index_target=target,
                         )
-                        if task_queue:
-                            task_queue.append(task, time.monotonic() + transient_backoff(target_config, current.failures))
-                            break
-                        continue
+                        task_queue.append(task, 0.0 if retry_budget.exhausted else time.monotonic() + transient_backoff(target_config, current.failures))
+                        break
                     if current.strategy == "resume" and current.pagination_supported:
                         parts = split_window(current) if (not collapsed and _can_split_cdx_window(current, exc)) else []
                         if parts:
@@ -2115,11 +2255,10 @@ def index_archive(
                     error_id = _defer_transient_window(
                         target_config, database, plan, current, persist_task_state, seen, error_id,
                         exc, callback, completed_windows, total_windows, stop_event,
-                        yield_to_other_tasks=bool(task_queue) or retry_budget.exhausted, index_scope=active_error_scope(), index_target=target,
+                        yield_to_other_tasks=True, index_scope=active_error_scope(), index_target=target,
                     )
-                    if task_queue:
-                        task_queue.append(task, time.monotonic() + transient_backoff(target_config, current.failures))
-                        break
+                    task_queue.append(task, 0.0 if retry_budget.exhausted else time.monotonic() + transient_backoff(target_config, current.failures))
+                    break
                 except RuntimeError as exc:
                     target_bad_request = isinstance(exc, PermanentRequestError) and exc.invalid_index_target()
                     if isinstance(exc, PermanentRequestError) and (exc.status == 403 or target_bad_request):
@@ -2174,6 +2313,11 @@ def index_archive(
                         )
                         persist_task_state(encode_plan(plan), False, seen, error_id)
                     raise
+                finally:
+                    retry_budget.request_wall_seconds += task_queue.last_request_seconds
+                    if request_on_owner and retry_budget.active:
+                        network_wait = request_seconds if request_was_paged else task_queue.last_request_seconds
+                        retry_budget.started += min(max(0.0, network_wait), max(0.0, time.monotonic() - request_started))
             retry_budget.pause()
             if budget_limit is not None:
                 with database:
@@ -2198,7 +2342,11 @@ def index_archive(
     status = text_index_status(database, config, collect=False)
     emit(callback, ProgressEvent('index_status', format_index_status(status),
          status['complete_targets'], status['selected_targets'],
-         {**{key: value for key, value in status.items() if key != 'targets'}, 'retain_notice': True}))
+         {**{key: value for key, value in status.items() if key != 'targets'},
+          'verified_complete_targets': status['complete_targets'],
+          'rows_received': rows_received, 'rows_stored': rows_stored,
+          'strategy_transitions': strategy_transitions, **task_queue.counts(),
+          **endpoint_health.snapshot(), **transport_counters(), 'retain_notice': True}))
     return bool(status['unfinished_targets'])
 
 class InvalidPageCount(MalformedCDXResponse):
@@ -2218,6 +2366,12 @@ def _request_paged_count(
     single count timeout previously pushed Archive Scout into its much slower
     resume-window fallback immediately.
     """
+    cache = getattr(client, "count_capability_cache", None)
+    endpoint = endpoints[0]
+    if cache is not None and cache.unavailable(endpoint, params):
+        error = InvalidPageCount("Cached unusable CDX page-count shape; using resume traversal with unchanged filters", splittable=False, endpoint=endpoint)
+        error.cached = True
+        raise error
     attempts = max(PAGED_REQUEST_ATTEMPTS, int(config.retries))
     last_error: BaseException | None = None
     for attempt in range(1, attempts + 1):
@@ -2226,14 +2380,18 @@ def _request_paged_count(
         try:
             payload = request_cdx_json_payload(
                 client,
-                endpoints,
+                (endpoint,),
                 params,
                 max_bytes=1024 * 1024,
             )
             try:
                 return parse_num_pages(payload)
             except ValueError as exc:
-                raise InvalidPageCount(str(exc), splittable=False) from exc
+                if cache is not None:
+                    cache.remember(endpoint, params, payload)
+                error = InvalidPageCount(str(exc), splittable=False, endpoint=endpoint)
+                error.response_started = True
+                raise error from exc
         except (InvalidPageCount, RateLimitDeferred, PermanentRequestError, Stopped):
             raise
         except TransientRequestError as exc:

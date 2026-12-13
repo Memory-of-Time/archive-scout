@@ -371,6 +371,7 @@ class NetworkConfig:
     connection_retry_seconds: float = 3.0
     coordinated_connection_recovery: bool = False
     diagnostics: bool = True
+    keep_system_awake: bool = False
 
     def normalized(self) -> "NetworkConfig":
         backend = self.backend.strip().casefold() or "auto"
@@ -398,6 +399,7 @@ class NetworkConfig:
             connection_retry_seconds=min(30.0, max(1.0, float(self.connection_retry_seconds))),
             coordinated_connection_recovery=bool(self.coordinated_connection_recovery),
             diagnostics=bool(self.diagnostics),
+            keep_system_awake=bool(self.keep_system_awake),
         )
 
     def to_payload(self) -> dict:
@@ -725,11 +727,19 @@ def project_config_from_payload(payload: dict, path: Path) -> ProjectConfig:
     loaded_cdx_workers = int(network_payload.get("cdx_workers", 10))
     loaded_workers = int(payload.get("workers", 10))
     loaded_download_delay = float(payload.get("download_delay", 0.125))
+    # Settings saved since v1.2.6 are deliberate. Never reinterpret their
+    # values as old defaults merely because the application version changed.
+    version_text = str(payload.get("version", ""))
+    try:
+        saved_version = tuple(int(part) for part in version_text.split("."))
+        legacy_transport_defaults = len(saved_version) == 3 and saved_version < (1, 2, 6)
+    except ValueError:
+        legacy_transport_defaults = not version_text or version_text.casefold() == "prerelease"
 
     # Preserve compatibility with early prerelease projects without exposing old
     # product branding. Only untouched historical default combinations are
     # upgraded; user-customized transport settings remain exactly as saved.
-    if loaded_page_size == 5000 and loaded_cdx_delay == 1.0 and loaded_page_blocks == 1:
+    if legacy_transport_defaults and loaded_page_size == 5000 and loaded_cdx_delay == 1.0 and loaded_page_blocks == 1:
         loaded_page_size = 25000
         loaded_cdx_delay = 0.75
         loaded_page_blocks = 6
@@ -741,12 +751,13 @@ def project_config_from_payload(payload: dict, path: Path) -> ProjectConfig:
         and loaded_page_blocks == 6
         and loaded_cdx_workers == 6
     )
-    if untouched_legacy_defaults:
+    if legacy_transport_defaults and untouched_legacy_defaults:
         loaded_page_size = 50000
         loaded_page_blocks = 0
         loaded_cdx_workers = 10
     if (
-        loaded_page_size == 50000
+        legacy_transport_defaults
+        and loaded_page_size == 50000
         and loaded_cdx_delay == 0.75
         and loaded_page_blocks == 9
         and loaded_cdx_workers == 10
@@ -758,7 +769,8 @@ def project_config_from_payload(payload: dict, path: Path) -> ProjectConfig:
     # to the final fast defaults. Deliberately customized network profiles keep
     # their saved values.
     if (
-        loaded_page_size == 50000
+        legacy_transport_defaults
+        and loaded_page_size == 50000
         and loaded_cdx_delay == 0.75
         and loaded_page_blocks == 0
         and loaded_cdx_workers == 10
@@ -770,23 +782,22 @@ def project_config_from_payload(payload: dict, path: Path) -> ProjectConfig:
     # in flight using the historical pageSize=9 grouping. Upgrade only the
     # untouched v1.0.4 automatic indexing profile.
     if (
-        loaded_page_size == 100000
+        legacy_transport_defaults
+        and loaded_page_size == 100000
         and loaded_cdx_delay == 0.75
         and loaded_page_blocks == 0
         and loaded_cdx_workers == 10
         and str(network_payload.get("index_strategy", "auto")).casefold() == "auto"
     ):
         loaded_page_blocks = 9
-    # The 2026 service-oriented default is 2.5 seconds between CDX starts.
-    # Migrate only historical untouched 0.75-second defaults; an explicit
-    # custom interval other than that historical default is preserved.
-    if loaded_cdx_delay == 0.75 and str(payload.get("version", "")) not in {"1.2.6", "1.2.7", "1.2.8", "1.3.0", VERSION}:
+    # Migrate the old 0.75-second CDX default only for legacy projects.
+    if legacy_transport_defaults and loaded_cdx_delay == 0.75:
         loaded_cdx_delay = 1.5
     # v1.0.3 shipped conservative replay defaults (4 workers, 0.5 s
     # between request starts). Upgrade only that untouched pair to the v1.0.4
     # high-throughput replay profile: ten persistent connections and eight
     # request starts per second. Any custom value remains user-controlled.
-    if loaded_workers == 4 and loaded_download_delay == 0.5:
+    if legacy_transport_defaults and loaded_workers == 4 and loaded_download_delay == 0.5:
         loaded_workers = 10
         loaded_download_delay = 0.125
     return ProjectConfig(
@@ -897,6 +908,7 @@ def project_config_from_payload(payload: dict, path: Path) -> ProjectConfig:
             connection_retry_seconds=float(network_payload.get("connection_retry_seconds", 3.0)),
             coordinated_connection_recovery=bool(network_payload.get("coordinated_connection_recovery", False)),
             diagnostics=bool(network_payload.get("diagnostics", True)),
+            keep_system_awake=bool(network_payload.get("keep_system_awake", False)),
         ),
         target_settings=dict(payload.get("target_settings") or {}),
         auto_backup=bool(payload.get("auto_backup", True)),

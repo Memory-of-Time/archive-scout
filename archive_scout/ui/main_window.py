@@ -264,6 +264,7 @@ class ArchiveScoutApp(tk.Tk):
         self.network_trust_env_var = tk.BooleanVar(value=True)
         self.network_persistent_var = tk.BooleanVar(value=True)
         self.network_connection_gate_var = tk.BooleanVar(value=False)
+        self.keep_system_awake_var = tk.BooleanVar(value=False)
         self.network_retry_base_var = tk.StringVar(value="5")
         self.network_retry_max_var = tk.StringVar(value="120")
         self.network_failure_limit_var = tk.StringVar(value="8")
@@ -1242,7 +1243,8 @@ class ArchiveScoutApp(tk.Tk):
             ttk.Entry(recovery, textvariable=variable, width=18).grid(row=row, column=1, sticky="ew", padx=(8, 0), pady=3)
         ttk.Checkbutton(recovery, text="Automatically continue after recoverable Internet Archive outages", variable=self.network_persistent_var).grid(row=5, column=0, columnspan=2, sticky="w", pady=(5, 2))
         ttk.Checkbutton(recovery, text="Experimental: coordinate recovery after confirmed host connection failures", variable=self.network_connection_gate_var).grid(row=6, column=0, columnspan=2, sticky="w", pady=(5, 2))
-        ttk.Label(recovery, text="Scout keeps retrying connection and service failures while automatic recovery is on. Repeated validation failures stay incomplete for Resume. Scout honors server Retry-After within the configured wait policy.", style="Muted.TLabel", wraplength=520, justify="left").grid(row=7, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        ttk.Checkbutton(recovery, text="Prevent automatic sleep during text acquisition (Windows)", variable=self.keep_system_awake_var).grid(row=7, column=0, columnspan=2, sticky="w", pady=(5, 2))
+        ttk.Label(recovery, text="Scout keeps retrying connection and service failures while automatic recovery is on. Repeated validation failures stay incomplete for Resume. Scout honors server Retry-After within the configured wait policy.", style="Muted.TLabel", wraplength=520, justify="left").grid(row=8, column=0, columnspan=2, sticky="ew", pady=(4, 0))
 
         redirects = ttk.LabelFrame(tab, text="Redirect handling", padding=10)
         redirects.grid(row=1, column=1, sticky="nsew", padx=(6, 0), pady=8)
@@ -1856,6 +1858,7 @@ class ArchiveScoutApp(tk.Tk):
                 connection_failure_pause_threshold=(self.loaded_project_config.network.connection_failure_pause_threshold if self.loaded_project_config else NetworkConfig().connection_failure_pause_threshold),
                 connection_retry_seconds=(self.loaded_project_config.network.connection_retry_seconds if self.loaded_project_config else NetworkConfig().connection_retry_seconds),
                 coordinated_connection_recovery=self.network_connection_gate_var.get(),
+                keep_system_awake=self.keep_system_awake_var.get(),
                 diagnostics=(self.loaded_project_config.network.diagnostics if self.loaded_project_config else NetworkConfig().diagnostics),
             )
             from_date = normalize_cdx_date(self.from_date_var.get(), end=False)
@@ -3064,6 +3067,7 @@ class ArchiveScoutApp(tk.Tk):
         self.network_trust_env_var.set(network.trust_environment)
         self.network_persistent_var.set(network.persistent_retries)
         self.network_connection_gate_var.set(network.coordinated_connection_recovery)
+        self.keep_system_awake_var.set(network.keep_system_awake)
         self.network_retry_base_var.set(str(network.retry_base_seconds))
         self.network_retry_max_var.set(str(network.retry_max_seconds))
         self.network_failure_limit_var.set(str(network.failure_pause_threshold))

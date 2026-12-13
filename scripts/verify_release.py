@@ -11,7 +11,7 @@ def main() -> int:
     sys.path.insert(0, str(root))
     from archive_scout.constants import APP_NAME, VERSION, SCHEMA_VERSION
 
-    assert (APP_NAME, VERSION, SCHEMA_VERSION) == ("Archive Scout", "1.3.3", 13), "release metadata mismatch"
+    assert (APP_NAME, VERSION, SCHEMA_VERSION) == ("Archive Scout", "1.3.4", 13), "release metadata mismatch"
     project = (root / "pyproject.toml").read_text(encoding="utf-8")
     assert re.search(r'(?m)^name\s*=\s*"archive-scout"', project), "distribution name"
     assert re.search(r'(?m)^version\s*=\s*"' + re.escape(VERSION) + r'"', project), "distribution version"
@@ -38,6 +38,8 @@ def main() -> int:
         contents = (root / script).read_text(encoding="utf-8")
         for name in expected:
             assert name in contents, f"{script} missing {name}"
+        assert "scripts/write_build_manifest.py" in contents, f"{script} missing source provenance generation"
+        assert "archive_scout/build_manifest.json" in contents, f"{script} missing embedded source provenance"
     for ext in ("png", "ico", "icns"):
         assert (root / "archive_scout/assets" / f"archive_scout.{ext}").is_file(), "missing platform icon"
     for file in ("Install Archive Scout.cmd", "Uninstall Archive Scout.cmd", "install.ps1", "uninstall.ps1"):

@@ -5,14 +5,24 @@ import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import nullcontext
+from dataclasses import dataclass
 
 from ..events import Stopped
+from .endpoint_health import EndpointAdmissionDeferred
+
+
+@dataclass(slots=True)
+class RequestResult:
+    value: object
+    error: BaseException | None
+    elapsed: float
+    ticket: object
 
 
 class TargetQueue:
     """One database owner, a bounded number of ordinary requests, and a disk-backed delay queue."""
 
-    def __init__(self, database, config, tasks, workers, stop, on_idle):
+    def __init__(self, database, config, tasks, workers, stop, on_idle, endpoint_health=None):
         self.db = database
         self.config = config
         self.tasks = iter(tasks)
@@ -20,6 +30,10 @@ class TargetQueue:
         self.stop = stop
         self.on_idle = on_idle
         self.last_idle_due = None
+        self.endpoint_health = endpoint_health
+        self.last_request_seconds = 0.0
+        self.logical_turns = {"answered": 0, "connection_failed": 0, "failed": 0}
+        self.request_wall_seconds = 0.0
         self.cancel = threading.Event()
         self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="cdx-domain")
         self.pending = {}
@@ -43,13 +57,15 @@ class TargetQueue:
                 self.db.execute(f"DELETE FROM {table}")
 
     def remember(self, key, completed, extra, budget, histories):
-        if not (completed or extra or budget.attempts or histories):
+        if not (completed or extra or budget.attempts or histories or
+                getattr(budget, "request_wall_seconds", 0.0) or getattr(budget, "stall_revisits", 0)):
             return
         cursors = [[start, end, [item.hex() for item in history.recent]]
                    for (start, end), history in histories.items() if history.recent]
         with self.db:
             self.db.execute("INSERT INTO normal_index_turns VALUES(?,?)",
-                (key, json.dumps([completed, extra, budget.attempts, budget.elapsed, cursors])))
+                (key, json.dumps([completed, extra, budget.attempts, budget.elapsed, cursors,
+                    getattr(budget, "request_wall_seconds", 0.0), getattr(budget, "stall_revisits", 0)])))
         self.suspended += 1
         self.retrying += int(bool(budget.attempts))
 
@@ -63,7 +79,7 @@ class TargetQueue:
                 saved = json.loads(row[0])
                 self.retrying -= int(bool(saved[2]))
                 return saved
-        return 0, 0, 0, 0.0, []
+        return 0, 0, 0, 0.0, [], 0.0, 0
 
     def defer_target(self, target):
         with self.db:
@@ -90,17 +106,30 @@ class TargetQueue:
             return self.db.execute("SELECT * FROM normal_index_queue ORDER BY due,id LIMIT 1").fetchone()
         return None
 
+    def counts(self):
+        now = time.monotonic()
+        due = self.db.execute("SELECT COUNT(*) FROM normal_index_queue WHERE due<=?", (now,)).fetchone()[0]
+        waiting = bool(self.endpoint_health and self.endpoint_health.open)
+        return {"queue_unit": "saved_windows", "queued_windows": self.queued,
+                "queued_due_now": 0 if waiting else due,
+                "queued_cooling": self.queued - due,
+                "endpoint_waiting": due if waiting else 0,
+                "in_flight": len(self.pending),
+                "logical_turns": dict(self.logical_turns),
+                "request_wall_seconds": self.request_wall_seconds}
+
     def take(self):
         while self:
             stopping = self.stop.is_set()
             if stopping and not self.pending:
                 raise Stopped
-            if self.barrier is not None and not self.pending:
+            permitted = self.endpoint_health is None or self.endpoint_health.can_admit()
+            if self.barrier is not None and not self.pending and permitted:
                 task, self.barrier = self.barrier, None
                 return task, None
             first = self._first_waiting()
-            if not stopping and self.barrier is None and len(self.pending) < self.workers:
-                if first and first["due"] <= time.monotonic() and (not self.source_open or not self.prefer_fresh):
+            if not stopping and permitted and self.barrier is None and len(self.pending) < self.workers:
+                if first and first["due"] <= time.monotonic() and (first["due"] < 0 or not self.source_open or not self.prefer_fresh):
                     self.prefer_fresh = True
                     with self.db:
                         self.db.execute("DELETE FROM normal_index_queue WHERE id=?", (first["id"],))
@@ -121,6 +150,12 @@ class TargetQueue:
                     future = next(iter(done))
                     task, started = self.pending.pop(future)
                     return task, (future, started)
+            elif not permitted:
+                remaining = max(0.05, self.endpoint_health.wait_seconds())
+                if self.endpoint_health.next_probe_at != self.last_idle_due:
+                    self.last_idle_due = self.endpoint_health.next_probe_at
+                    self.on_idle(remaining)
+                self.stop.wait(min(0.15, remaining))
             elif first:
                 remaining = first["due"] - time.monotonic()
                 if remaining > 0 and first["due"] != self.last_idle_due:
@@ -130,14 +165,44 @@ class TargetQueue:
                     self.stop.wait(min(5.0, remaining))
         return None, None
 
-    def submit(self, task, client, request, current):
-        scoped, target = task[1], task[0]
-        def fetch():
+    def _run_request(self, client, request, scoped, target, current, ticket):
+        started = time.monotonic()
+        try:
             context = getattr(client, "cancellation_scope", None)
             with context(self.cancel) if callable(context) else nullcontext():
-                return request(client, scoped, target, current)
+                value = request(client, scoped, target, current)
+            return RequestResult(value, None, time.monotonic() - started, ticket)
+        except BaseException as exc:
+            return RequestResult(None, exc, time.monotonic() - started, ticket)
+
+    def _consume(self, result):
+        self.last_request_seconds = result.elapsed
+        self.request_wall_seconds += result.elapsed
+        if self.endpoint_health is not None:
+            self.endpoint_health.finish(result.ticket, result.error)
+        outcome = ("connection_failed" if getattr(result.error, "connection_failed", False)
+                   else "failed" if result.error is not None else "answered")
+        self.logical_turns[outcome] += 1
+        if result.error is not None:
+            raise result.error
+        return result.value
+
+    def result(self, future):
+        return self._consume(future.result())
+
+    def request(self, task, client, request, current):
+        ticket = self.endpoint_health.begin() if self.endpoint_health is not None else None
+        if self.endpoint_health is not None and ticket is None:
+            raise EndpointAdmissionDeferred("CDX endpoint recovery probe is not eligible")
+        return self._consume(self._run_request(client, request, task[1], task[0], current, ticket))
+
+    def submit(self, task, client, request, current):
+        ticket = self.endpoint_health.begin() if self.endpoint_health is not None else None
+        if self.endpoint_health is not None and ticket is None:
+            self.append(task, -1.0)
+            return
         started = time.monotonic()
-        self.pending[self.pool.submit(fetch)] = (task, started)
+        self.pending[self.pool.submit(self._run_request, client, request, task[1], task[0], current, ticket)] = (task, started)
 
     def close(self):
         self.cancel.set()

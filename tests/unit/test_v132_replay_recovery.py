@@ -37,6 +37,8 @@ class ReplayRouteRecovery(unittest.TestCase):
                 self.assertEqual(transport.dispatch_slots(8), 1)
                 transport._backend_result(transport._await_backend(first, stop, wait=False), False)
                 self.assertEqual(transport.snapshot()['replay_confirmations_remaining'], 2)
+                self.assertEqual(transport.dispatch_slots(8), 0)
+                clock[0] += transport.BACKEND_RECOVERY_SECONDS
                 transport._backend_reachable(transport._await_backend(first, stop, wait=False))
                 self.assertEqual(transport.dispatch_slots(8), 1)
                 transport._backend_reachable(transport._await_backend(first, stop, wait=False))

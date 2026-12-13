@@ -18,6 +18,7 @@ class PageFetchResult:
     elapsed: float
     error: BaseException | None = None
     resume_key: str | None = None
+    endpoint_ticket: object = None
 
     @property
     def succeeded(self) -> bool:
@@ -68,6 +69,7 @@ def iter_cdx_pages(
     prefer_text: bool = True,
     json_only: bool = False,
     deadline: float | None = None,
+    endpoint_health=None,
 ) -> Iterator[PageFetchResult]:
     """Yield independent CDX pages as soon as each page completes.
 
@@ -81,7 +83,7 @@ def iter_cdx_pages(
     endpoint_tuple = tuple(endpoints)
     pool_cancel = threading.Event()
 
-    def fetch(page: int) -> PageFetchResult:
+    def fetch(page: int, ticket=None) -> PageFetchResult:
         if stop_event.is_set():
             raise Stopped
         started = time.monotonic()
@@ -104,20 +106,20 @@ def iter_cdx_pages(
                         max_bytes=max_bytes,
                         prefer_text=prefer_text,
                     )
-            return PageFetchResult(page, result.rows, time.monotonic() - started, resume_key=result.resume_key)
+            return PageFetchResult(page, result.rows, time.monotonic() - started, resume_key=result.resume_key, endpoint_ticket=ticket)
         except RateLimitDeferred as exc:
             # A quota/overload exhaustion is one pool-wide control signal, not a
             # thousand independent page failures.  Set the local cancel token in
             # the worker that first observes it so admission/gate waits in sibling
             # workers wake before the scheduler thread sees this result.
             pool_cancel.set()
-            return PageFetchResult(page, [], time.monotonic() - started, exc)
+            return PageFetchResult(page, [], time.monotonic() - started, exc, endpoint_ticket=ticket)
         except Stopped:
             if pool_cancel.is_set() and not stop_event.is_set():
                 return PageFetchResult(page, [], time.monotonic() - started, Stopped("paged request cancelled by service pause"))
             raise
         except Exception as exc:
-            return PageFetchResult(page, [], time.monotonic() - started, exc)
+            return PageFetchResult(page, [], time.monotonic() - started, exc, endpoint_ticket=ticket)
 
     executor = ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="archive-scout-cdx")
     pending: dict[Future[PageFetchResult], int] = {}
@@ -126,13 +128,15 @@ def iter_cdx_pages(
     def fill() -> None:
         # Bound *results*, not merely worker threads. Submitting all 1,000 page
         # numbers lets completed bodies pile up while SQLite consumes a page.
-        while (len(pending) < worker_count * 2 and not stop_event.is_set()
+        while (len(pending) < worker_count and not stop_event.is_set()
                and not pool_cancel.is_set()
+               and (endpoint_health is None or endpoint_health.can_admit())
                and (deadline is None or time.monotonic() < deadline)):
             page = next(remaining, None)
             if page is None:
                 break
-            pending[executor.submit(fetch, int(page))] = int(page)
+            ticket = endpoint_health.begin() if endpoint_health is not None else None
+            pending[executor.submit(fetch, int(page), ticket)] = int(page)
 
     service_pause: RateLimitDeferred | None = None
     try:
@@ -149,6 +153,8 @@ def iter_cdx_pages(
                     result = future.result()
                 except CancelledError:
                     continue
+                if endpoint_health is not None:
+                    endpoint_health.finish(result.endpoint_ticket, result.error)
                 if isinstance(result.error, RateLimitDeferred):
                     if service_pause is None:
                         service_pause = result.error

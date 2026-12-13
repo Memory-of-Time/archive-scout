@@ -66,7 +66,7 @@ class NormalInventoryTests(unittest.TestCase):
                 self.assertEqual([q.get("resumeKey") for q in calls], [None, None, None, "opaque"])
                 self.assertEqual(self.db.execute("SELECT count(*) FROM captures").fetchone()[0], 2)
                 self.assertEqual(tuple(self.db.execute("SELECT complete,terminal_method FROM index_coverage").fetchone()),
-                                 (1, "paged_then_resume"))
+                                 (1, "resume_reverified" if count == 0 and count is not False else "resume_after_invalid_count"))
 
     def test_scoped_denials_recover_independently_and_invalid_shared_filter_raises(self):
         domains = ["a.example", "b.example", "c.example", "d.example"]
@@ -289,7 +289,7 @@ class NormalInventoryTests(unittest.TestCase):
         self.assertCountEqual(calls, ["empty.example", "numbered.example"])
         self.assertEqual(self.db.execute("SELECT count(*) FROM captures").fetchone()[0], 4)
 
-    def test_legacy_partial_window_finishes_saved_cursor_before_full_verification(self):
+    def test_legacy_partial_window_reverifies_unknown_cursor_issuer_before_full_verification(self):
         from archive_scout.cdx.indexer import IndexPlan, encode_plan, save_coverage_state
         sig = cdx_query_signature(self.cfg)
         with self.db:
@@ -307,7 +307,7 @@ class NormalInventoryTests(unittest.TestCase):
             return CDXRows([capture("a.example", len(calls))])
         with patch.object(HttpClient, "get_cdx_any", fetch):
             self.assertFalse(index_archive(self.cfg, self.db, threading.Event()))
-        self.assertEqual(calls, [("20020101000000", "saved"), (self.cfg.from_date, None)])
+        self.assertEqual(calls, [("20020101000000", None), (self.cfg.from_date, None)])
         self.assertEqual(self.db.execute("SELECT complete FROM index_coverage").fetchone()[0], 1)
 
 

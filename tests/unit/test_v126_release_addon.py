@@ -77,23 +77,26 @@ class RecoveryTests(unittest.TestCase):
 
     def test_each_rejected_attempt_counts_once_and_remains_incomplete(self):
         class VirtualWait(threading.Event):
-            def __init__(self):super().__init__();self.waits=[]
+            def __init__(self):super().__init__();self.waits=[];self.elapsed=0.0
             def wait(self,timeout=None):
                 self.waits.append(timeout)
-                if len(self.waits)==8:self.set()
+                self.elapsed += timeout or 0.0
+                if len(self.waits)>30:self.set()
                 return self.is_set()
         with tempfile.TemporaryDirectory() as temp:
             cfg=config(Path(temp)); db=open_database(cfg.output_dir); stop=VirtualWait(); events=[]
-            with patch.object(HttpClient,'get_cdx_any',return_value=CDXRows(rows(host='unrelated.invalid'))) as request:
+            with patch.object(HttpClient,'get_cdx_any',return_value=CDXRows(rows(host='unrelated.invalid'))) as request, \
+                 patch('archive_scout.cdx.scheduler.time.monotonic', side_effect=lambda: stop.elapsed), \
+                 patch('archive_scout.cdx.indexer.time.time', side_effect=lambda: 1700000000.0 + stop.elapsed):
                 self.assertTrue(index_archive(cfg,db,stop,events.append))
             self.assertEqual(request.call_count,4)
-            self.assertEqual(stop.waits,[5,10,20])
+            self.assertEqual(sum(stop.waits),35)
             state=db.execute('SELECT plan_json,complete FROM index_coverage').fetchone()
             self.assertEqual(decode_plan(state['plan_json'],[]).pending[0].failures,4)
             self.assertEqual(state['complete'],0)
             self.assertEqual(db.execute('SELECT COUNT(*) FROM captures').fetchone()[0],0)
-            notices=[e for e in events if 'remains unverified' in e.message]
-            self.assertEqual(len(notices),3)
+            notices=[e for e in events if 'Deferred one failed target' in e.message]
+            self.assertEqual(len(notices),4)
             self.assertTrue(all(e.detail['retain_notice'] and 'unrelated host' in e.message for e in notices))
             db.close()
 

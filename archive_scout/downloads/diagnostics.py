@@ -104,7 +104,9 @@ class AcquisitionDiagnostics:
         self.root, self.callback, self.enabled = Path(root), callback, enabled
         self.kind = "media" if kind == "media" else "text"
         self.build = build_fingerprint()
-        self.run = {'build_id': self.build, 'acquisition_run_id': uuid4().hex,
+        from ..build_info import build_provenance
+        self.run = {'build_id': self.build, 'build_provenance': build_provenance(),
+                    'acquisition_run_id': uuid4().hex,
                     'acquisition_started_at': utc_now()}
         self.lock = threading.Lock()
         self.responses = Counter()
@@ -116,6 +118,7 @@ class AcquisitionDiagnostics:
         self.representation_recovery_count = 0
         self.representation_recoveries = deque(maxlen=8)
         self.failures = Counter()
+        self.interruptions = Counter()
         self.transport_failures = Counter()
         self.host_outcomes = {}
         self.saved_replay_modes = Counter()
@@ -137,14 +140,36 @@ class AcquisitionDiagnostics:
             self.run['operation_run_id'] = self.error_run.operation_id
         self.summary_path = directory / (self.kind + '-acquisition')
         from .watchdog import OwnerWatchdog
+        from ..network.pause import PauseMonitor
+        self.pause_monitor = PauseMonitor(callback=self.process_pause)
         self.watchdog = OwnerWatchdog(self.summary_path, enabled=enabled, build_id=self.build,
                                       run_id=self.run['acquisition_run_id'],
-                                      diagnostic_run_id=self.run.get('diagnostic_run_id'))
+                                      diagnostic_run_id=self.run.get('diagnostic_run_id'),
+                                      pause_monitor=self.pause_monitor if self.kind == 'text' else None)
 
     def close(self):
         self.watchdog.close()
-        if self.batch_saved or self.phase_saved_base or self.failures:
+        if self.batch_saved or self.phase_saved_base or self.failures or self.interruptions:
             self.summary(self.batch_saved, final=True)
+
+    def process_pause(self, evidence):
+        # This records a gap in observed execution. It does not diagnose sleep.
+        if not self.enabled:
+            return
+        if self.error_run is not None:
+            self.error_run.record('timeline', 'process_pause', dict(evidence))
+        self._emit(ProgressEvent('process_pause',
+            'Observed an execution heartbeat gap; interrupted replay work remains resumable.',
+            detail=dict(evidence)))
+
+    def interruption(self, row, exc):
+        self.interruptions['interrupted_by_pause'] += 1
+        self.capture_outcome(row, 'interrupted_by_pause', exc)
+
+    def admitted(self, row):
+        if self.error_run is not None and row.get('turn_id'):
+            self.error_run.record('timeline', 'text_attempt_admitted',
+                {'capture_id': int(row['id']), 'turn_id': row['turn_id']})
 
     def capture_outcome(self, row, outcome, exception=None):
         if self.error_run is None:
@@ -160,6 +185,9 @@ class AcquisitionDiagnostics:
                 self.error_run.capture_failure(row, outcome, exception, kind=self.kind)
             except Exception:
                 pass
+        elif 'turn_id' in row.keys():
+            self.error_run.record('timeline', self.kind + '_capture_outcome',
+                {'capture_id': int(row['id']), 'turn_id': row['turn_id'], 'outcome': outcome})
 
     def saved(self, row=None, replay_retry_variant=None):
         with self.lock:
@@ -302,7 +330,9 @@ class AcquisitionDiagnostics:
             elapsed, used = now-self.resource_sample[0], cpu-self.resource_sample[1]
             self.resource_sample = (now, cpu)
             extra = {'original_host_outcomes': self.host_outcomes, 'saved_replay_modes': self.saved_replay_modes} if self.error_run else {}
-            return {**self.run, **extra, 'response_counts': dict(self.responses),
+            return {**self.run, **extra, **self.pause_monitor.snapshot(),
+                    'interruption_categories': dict(self.interruptions),
+                    'response_counts': dict(self.responses),
                     'representation_recovery_count': self.representation_recovery_count,
                     'recent_representation_recoveries': list(self.representation_recoveries),
                     'transport_failure_phases': dict(self.transport_failures),
