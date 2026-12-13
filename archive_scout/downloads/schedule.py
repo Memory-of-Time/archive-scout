@@ -260,3 +260,50 @@ def scheduled_retry_rows(database: sqlite3.Connection, config=None, *, respect_s
 def next_due(database: sqlite3.Connection, config=None, *, respect_selection=False, categories=()) -> float | None:
     rows = scheduled_retry_rows(database, config, respect_selection=respect_selection, categories=categories)
     return float(rows[0][1]) if rows else None
+
+
+class RetryBacklogSampler:
+    """Bounded project-schedule health, never a hot-path inventory count.
+
+    Schedules remain present while a capture is in flight.  These counts are
+    deliberately not advertised as the current scope's ready queue.  A large
+    prefix yields an explicit lower bound instead of an unbounded COUNT scan.
+    """
+
+    def __init__(self, database, *, limit=4096, interval=30.0):
+        self.database = database
+        self.limit = max(1, min(65536, int(limit)))
+        self.interval = max(1.0, float(interval))
+        self._sampled_at = None
+        self._snapshot = None
+
+    def snapshot(self, *, force=False):
+        monotonic_now = time.monotonic()
+        if (not force and self._snapshot is not None
+                and monotonic_now - self._sampled_at < self.interval):
+            return {**self._snapshot, 'sample_age_seconds': max(0.0, monotonic_now-self._sampled_at)}
+        now = time.time()
+        rows = self.database.execute(
+            "SELECT next_eligible_at FROM text_retry_schedule INDEXED BY text_retry_due_idx "
+            "ORDER BY next_eligible_at,capture_id LIMIT ?", (self.limit + 1,)).fetchall()
+        truncated = len(rows) > self.limit
+        prefix = rows[:self.limit]
+        due = sum(float(row[0]) <= now for row in prefix)
+        oldest = float(rows[0][0]) if rows else None
+        # Once an ordered future deadline is observed, every due entry was in
+        # the bounded prefix even if the total schedule cardinality is larger.
+        due_exact = not truncated or float(rows[-1][0]) > now
+        self._sampled_at = monotonic_now
+        self._snapshot = {
+            'scope': 'project_schedules_including_in_flight',
+            'sampled_at_epoch': now,
+            'sample_limit': self.limit,
+            'scheduled_entries_count': len(prefix),
+            'scheduled_entries_count_exact': not truncated,
+            'due_entries_count': due,
+            'due_entries_count_exact': due_exact,
+            'oldest_next_eligible_at': oldest,
+            'oldest_due_age_seconds': max(0.0, now-oldest) if oldest is not None and oldest <= now else None,
+            'sample_age_seconds': 0.0,
+        }
+        return dict(self._snapshot)

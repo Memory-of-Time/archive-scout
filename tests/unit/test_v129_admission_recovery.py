@@ -24,7 +24,8 @@ from archive_scout.downloads.downloader import download_archive
 from archive_scout.downloads.rate_limit import reset_shared_traffic_state_for_tests
 from archive_scout.downloads.schedule import record_failure
 from archive_scout.events import ProgressEvent, Stopped
-from archive_scout.network.transports import ResilientTransport
+from archive_scout.network.transports import (ResilientTransport, TransportResponse,
+    _backend_attempted, _backend_received_headers)
 from archive_scout.scanning.jobs import ScanJob
 from archive_scout.ui.event_queue import CoalescingEventQueue
 from archive_scout.ui.main_window import ArchiveScoutApp
@@ -207,16 +208,33 @@ class RecoveryPolicyTests(unittest.TestCase):
         self.assertIsNone(t.last_success)
         self.assertEqual(t.cooldown_until,{})
 
-    def test_repeated_refusals_close_circuit_but_older_live_response_reopens_it(self):
+    def test_late_valid_response_is_retained_without_reopening_newer_cooldown(self):
         t = self.transport()
-        already_running = t._await_backend('httpx',threading.Event())
-        for _ in range(3):
-            failed = t._await_backend('httpx',threading.Event())
-            t._backend_result(failed,False)
-        self.assertEqual(t.dispatch_slots(10),0)
-        t._backend_result(already_running,True)
+        failed = []
+        def late_response(url, *_args, **_kwargs):
+            _backend_attempted(url)
+            for _ in range(3):
+                turn = t._await_backend('httpx', threading.Event())
+                failed.append(turn)
+                t._backend_result(turn, False)
+            self.assertEqual(t.dispatch_slots(10), 0)
+            _backend_received_headers(200)
+            return TransportResponse(200, {}, url, BODY, 'httpx', 0)
+        with patch.object(t.backends['httpx'], 'request', side_effect=late_response):
+            response = t.request('http://example.test/', {}, 1024, threading.Event())
+        self.assertEqual(response.data, BODY)
+        self.assertEqual(t.snapshot()['response_headers_received'], {'200': 1})
+        self.assertEqual(t.dispatch_slots(10), 0)
+        self.assertIsNone(t.last_success)
+        self.assertIsNone(t.last_replay_answer_at)
+        until = t.cooldown_until['httpx']
+        t._backend_result(failed[-1], False)
+        self.assertEqual(t.cooldown_until['httpx'], until)
+        with patch('archive_scout.network.transports.time.monotonic', return_value=until + 1):
+            probe = t._await_backend('httpx', threading.Event(), wait=False)
+            self.assertTrue(probe.probe)
+            t._backend_reachable(probe)
         self.assertEqual(t.dispatch_slots(10),10)
-        t._backend_result(failed,False)
         self.assertEqual(t.cooldown_until,{})
 
 

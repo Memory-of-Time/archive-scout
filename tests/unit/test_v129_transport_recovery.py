@@ -23,7 +23,7 @@ from archive_scout.downloads.rate_limit import reset_shared_traffic_state_for_te
 from archive_scout.downloads.validation import classify_exception
 from archive_scout.network.transports import (
     CurlTransportError, PermitRevoked, ResilientTransport, TransportExhaustedError,
-    TransportResponse, _pace_redirect_hop,
+    TransportResponse, _backend_attempted, _pace_redirect_hop,
 )
 from archive_scout.operations import run_project
 
@@ -191,17 +191,23 @@ class TransportRecoveryTests(unittest.TestCase):
         url, _held = self.server()
         transport = self.transport("auto")
         transport.BACKEND_RECOVERY_SECONDS = .12
-        expected_backends = set(transport.backend_names)
         failed = set()
         attempts = threading.Lock()
+        online = threading.Event()
+        restoration = None
 
         def intermittent(name, download):
             def call(*args, **kwargs):
+                nonlocal restoration
                 with attempts:
-                    offline = failed != expected_backends
+                    offline = not online.is_set()
                     if offline:
                         failed.add(name)
+                        if restoration is None:
+                            restoration = threading.Timer(.2, online.set)
+                            restoration.start()
                 if offline:
+                    _backend_attempted(args[0])
                     if name == "curl":
                         raise CurlTransportError(7, "test connection refused")
                     raise httpx.ConnectError("test connection refused")
@@ -239,6 +245,10 @@ class TransportRecoveryTests(unittest.TestCase):
 
             stop_event = threading.Event()
             deadline = threading.Timer(30, stop_event.set)
+            # Service restoration is independent of the client's library
+            # choices. Requiring every library to be attempted made the old
+            # fixture stay offline forever after endpoint refusals correctly
+            # stopped rotating pooled stacks.
             deadline.start()
             try:
                 with patch("archive_scout.downloads.downloader.HttpClient", FaultingClient), \
@@ -246,8 +256,10 @@ class TransportRecoveryTests(unittest.TestCase):
                     run_project(cfg, "download", stop_event)
             finally:
                 deadline.cancel()
+                if restoration is not None:
+                    restoration.cancel()
 
-            self.assertEqual(failed, expected_backends)
+            self.assertEqual(failed, {transport.backend_names[0]})
             files = list((root / "captures").rglob("*.txt"))
             self.assertEqual(len(files), count)
             self.assertTrue(all(hashlib.sha256(file.read_bytes()).digest() == hashlib.sha256(BODY).digest()

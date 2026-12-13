@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from time import perf_counter as _request_clock
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -166,14 +167,16 @@ class TargetQueue:
         return None, None
 
     def _run_request(self, client, request, scoped, target, current, ticket):
-        started = time.monotonic()
+        # Durations use the high-resolution monotonic clock. Absolute due times
+        # and deadlines elsewhere remain in time.monotonic()'s clock domain.
+        started = _request_clock()
         try:
             context = getattr(client, "cancellation_scope", None)
             with context(self.cancel) if callable(context) else nullcontext():
                 value = request(client, scoped, target, current)
-            return RequestResult(value, None, time.monotonic() - started, ticket)
+            return RequestResult(value, None, _request_clock() - started, ticket)
         except BaseException as exc:
-            return RequestResult(None, exc, time.monotonic() - started, ticket)
+            return RequestResult(None, exc, _request_clock() - started, ticket)
 
     def _consume(self, result):
         self.last_request_seconds = result.elapsed

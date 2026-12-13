@@ -38,7 +38,7 @@ from ..utils import atomic_write_bytes, hash_text, normalize_search, utc_now
 from .rate_limit import SharedFixedRateLimiter, shared_host_gate
 from .validation import (AlternateReplayUnverified, IdentityReplayUnverified, classify_exception,
                          check_indexed_body, check_replay_time)
-from .schedule import record_failure, clear_retry, prepare_retry_queue, select_due_retry, automatic_retry_allowed, restore_increased_size_limit
+from .schedule import record_failure, clear_retry, prepare_retry_queue, select_due_retry, automatic_retry_allowed, restore_increased_size_limit, RetryBacklogSampler
 from .representation import LayerProof
 from .checkpoint import prove_file, write_receipt, discard_receipt, sync_directory
 from .diagnostics import AcquisitionDiagnostics
@@ -515,6 +515,7 @@ def fetch_parse_scan(row: sqlite3.Row, config: ProjectConfig, jobs: list[ScanJob
         return {"capture_id": int(row["id"]), "path": path,
                 "bytes_saved": len(data), "content_hash": hashlib.sha256(data).hexdigest(),
                 "http_status": response["status"], "final_url": response["final_url"],
+                "backend": response.get("backend", ""),
                 "response_content_type": content_type, "deferred_scan": True}
     title, visible, links = parse_text_representation(raw, original, content_type)
     # Avoid a second full HTML parser pass in the download hot path. The page
@@ -547,6 +548,7 @@ def fetch_parse_scan(row: sqlite3.Row, config: ProjectConfig, jobs: list[ScanJob
         "http_status": response["status"],
         "final_url": response["final_url"],
         "response_content_type": content_type,
+        "backend": response.get("backend", ""),
     }
 
 
@@ -663,6 +665,7 @@ def fetch_retain_streamed(row: sqlite3.Row, config: ProjectConfig, client: HttpC
             "response_content_type": content_type, "deferred_scan": True,
             "representation_proof": proof_id,
             "encoding_recovery": response.get("encoding_recovery", ""),
+            "backend": response.get("backend", ""),
             "replay_retry_variant": retry_variant}
     except OSError as exc:
         exc.scout_file_stage = file_stage
@@ -978,7 +981,11 @@ def download_archive(
     owner_timings = {name: {'seconds': 0.0, 'maximum': 0.0, 'samples': 0}
                      for name in ('outcome', 'refill', 'callback', 'completed_wait')}
     finished_at = {}
+    active_turns = {}
     finished_lock = threading.Lock()
+    worker_tasks_started = network_turns_started = 0
+    cancelled_before_request = cancelled_after_request = 0
+    retry_backlog = RetryBacklogSampler(database)
 
     def observe_owner(name, seconds):
         timing = owner_timings[name]
@@ -995,13 +1002,23 @@ def download_archive(
                 and getattr(type(client).get, "__module__", "") == "archive_scout.cdx.client")
     if streamed:
         transport.replay_route_recovery = config.network.persistent_retries
+        transport.bind_replay_endpoint(REPLAY_URL)
 
     def measured_fetch(row):
+        nonlocal worker_tasks_started, network_turns_started
         turn = None
+        with finished_lock:
+            worker_tasks_started += 1
         try:
+            if stop_event.is_set():
+                error = Stopped()
+                error.request_not_started = True
+                raise error
             if streamed:
                 turn = ReplayTurn(turn_seconds, pause_monitor=diagnostics.pause_monitor,
-                                  turn_id=row['turn_id'])
+                                  turn_id=row['turn_id'], route_permit=row.get('_route_permit'))
+                with finished_lock:
+                    active_turns[int(row['id'])] = turn
                 token = replay_turn.set(turn)
                 try:
                     result = fetch_retain_streamed(row, config, client)
@@ -1015,11 +1032,18 @@ def download_archive(
         except BaseException as exc:
             # Keep correlation across HttpClient wrappers and validation errors.
             exc.turn_id = row['turn_id']
-            if turn is not None and turn.proven_no_request_sent:
-                exc.proven_no_request_sent = True
+            if turn is not None:
+                exc.request_not_started = turn.physical_request_calls == 0
+                exc.physical_request_calls = turn.physical_request_calls
+                exc.response_headers_received = turn.response_headers_received
+                # A whole-turn fact takes precedence over an unsent inner
+                # failure if an earlier backend/hop may already have sent.
+                exc.proven_no_request_sent = turn.proven_no_request_sent
             raise
         finally:
             with finished_lock:
+                active_turns.pop(int(row['id']), None)
+                network_turns_started += int(turn is not None and turn.physical_request_calls > 0)
                 finished_at[int(row['id'])] = time.monotonic()
 
     started = time.monotonic()
@@ -1059,6 +1083,9 @@ def download_archive(
                 transport_health = (client.transport.snapshot()
                     if isinstance(getattr(client, "transport", None), ResilientTransport) else {})
                 host_slots = client.host_gate.dispatch_slots(max_inflight) if streamed else max_inflight
+                with finished_lock:
+                    actual_network_turns = network_turns_started + sum(
+                        turn.physical_request_calls > 0 for turn in active_turns.values())
                 return {
                     **diagnostics.save_metrics(),
                     'transport': transport_health,
@@ -1066,6 +1093,12 @@ def download_archive(
                     'dispatch_slots': transport.dispatch_slots(host_slots) if streamed else max_inflight,
                     'host_dispatch_slots': host_slots,
                     'configured_workers': config.workers,
+                    'permitted_worker_ceiling': transport.dispatch_slots(host_slots) if streamed else max_inflight,
+                    'worker_tasks_started': worker_tasks_started,
+                    'logical_turns_with_network_calls': actual_network_turns,
+                    'cancelled_before_request': cancelled_before_request,
+                    'cancelled_after_request': cancelled_after_request,
+                    'retry_backlog': retry_backlog.snapshot(force=batch_phase != 'acquiring'),
                     'download_delay_seconds': config.download_delay,
                     'queued_running_tasks': len(futures),
                     'running_tasks': sum(f.running() for f in futures),
@@ -1117,131 +1150,175 @@ def download_archive(
                 slots = dispatch_capacity() - len(futures)
                 if slots <= 0:
                     return
-                busy_timeout = int(database.execute("PRAGMA busy_timeout").fetchone()[0])
-                database.execute("PRAGMA busy_timeout=250")
-                admission_started = time.monotonic()
-                busy_attempts = 0
+                reservations = deque(transport.reserve_replay_slots(
+                    slots, client.host_gate.dispatch_slots(max_inflight))) if streamed else deque()
+                if streamed and transport.replay_route_recovery:
+                    slots = len(reservations)
+                    if not slots:
+                        return
                 try:
-                    while True:
-                        rows: list[sqlite3.Row] = []
-                        try:
-                            if stop_event.is_set():
-                                raise Stopped
-                            if progressive and fresh_remaining and not fresh_rows and not parked:
-                                window = next(row_iter, None)
-                                if window is None:
-                                    fresh_remaining = False
-                                else:
-                                    candidates, skipped = window
-                                    fresh_rows.extend(candidates)
-                                    excluded += skipped
-                                    total += len(candidates)
-                            with database_write_lock, database:
-                                database.execute("BEGIN IMMEDIATE")
-                                for _ in range(slots):
-                                    if stop_event.is_set():
-                                        raise Stopped
-                                    if parked:
-                                        rows.append(parked.popleft())
-                                        continue
-                                    retry_row = None
-                                    # Interleave one due retry after each bounded block of
-                                    # fresh work. Read only indexed SQLite eligibility; do
-                                    # not rebuild the complete acquisition queue or pool.
-                                    if (config.network.persistent_retries and fresh_admitted >= 8
-                                            and not capture_ids and time.monotonic() >= retry_poll_at):
-                                        retry_row = select_due_retry(database, time.time(), persistent=progressive)
-                                        fresh_admitted = 0
-                                        if progressive and retry_row is None:
-                                            retry_poll_at = time.monotonic() + 2.0
-                                    if retry_row is not None:
-                                        if any(item["id"] == retry_row["id"] for item in rows):
-                                            continue
-                                        rows.append(retry_row)
-                                        total += 1  # an additional logical turn, not a new capture identity
-                                        continue
-                                    if not fresh_remaining:
-                                        break
-                                    if progressive:
-                                        if not fresh_rows:
-                                            break
-                                        row = fresh_rows.popleft()
+                    busy_timeout = int(database.execute("PRAGMA busy_timeout").fetchone()[0])
+                    database.execute("PRAGMA busy_timeout=250")
+                    admission_started = time.monotonic()
+                    busy_attempts = 0
+                    try:
+                        while True:
+                            rows: list[sqlite3.Row] = []
+                            try:
+                                if stop_event.is_set():
+                                    raise Stopped
+                                if progressive and fresh_remaining and not fresh_rows and not parked:
+                                    window = next(row_iter, None)
+                                    if window is None:
+                                        fresh_remaining = False
                                     else:
-                                        try:
-                                            row = next(row_iter)
-                                        except StopIteration:
-                                            fresh_remaining = 0
+                                        candidates, skipped = window
+                                        fresh_rows.extend(candidates)
+                                        excluded += skipped
+                                        total += len(candidates)
+                                with database_write_lock, database:
+                                    database.execute("BEGIN IMMEDIATE")
+                                    for _ in range(slots):
+                                        if stop_event.is_set():
+                                            raise Stopped
+                                        if parked:
+                                            rows.append(parked.popleft())
+                                            continue
+                                        retry_row = None
+                                        # Interleave one due retry after each bounded block of
+                                        # fresh work. Read only indexed SQLite eligibility; do
+                                        # not rebuild the complete acquisition queue or pool.
+                                        if (config.network.persistent_retries and fresh_admitted >= 8
+                                                and not capture_ids and time.monotonic() >= retry_poll_at):
+                                            retry_row = select_due_retry(database, time.time(), persistent=progressive)
+                                            fresh_admitted = 0
+                                            if progressive and retry_row is None:
+                                                retry_poll_at = time.monotonic() + 2.0
+                                        if retry_row is not None:
+                                            if any(item["id"] == retry_row["id"] for item in rows):
+                                                continue
+                                            rows.append(retry_row)
+                                            total += 1  # an additional logical turn, not a new capture identity
+                                            continue
+                                        if not fresh_remaining:
                                             break
-                                        fresh_remaining -= 1
-                                    fresh_admitted += int(row['state'] != 'error')
-                                    rows.append(row)
-                                if rows:
-                                    ids = [int(row['id']) for row in rows]
-                                    fields = ','.join('?' for _ in ids)
-                                    current = {int(row['id']): row for row in database.execute(f"""
-                                        SELECT c.*, CASE WHEN c.state='error' THEN {text_unavailable()}
-                                            ELSE 0 END AS was_unavailable, CASE WHEN c.state='error' THEN COALESCE((
-                                            SELECT CASE
-                                                WHEN s.last_category!='identity_replay_unverified'
-                                                AND NOT EXISTS (SELECT 1 FROM errors e INDEXED BY errors_capture_lookup_idx
-                                                    WHERE e.capture_id=c.id AND e.operation='download'
-                                                    AND e.category='identity_replay_unverified') THEN 'identity'
-                                                WHEN s.last_category!='alternate_replay_unverified'
-                                                AND NOT EXISTS (SELECT 1 FROM errors e INDEXED BY errors_capture_lookup_idx
-                                                    WHERE e.capture_id=c.id AND e.operation='download'
-                                                    AND e.category='alternate_replay_unverified') THEN 'alternate'
-                                                ELSE '' END FROM text_retry_schedule s WHERE s.capture_id=c.id
-                                            AND s.last_category IN ('incomplete_representation',
-                                                'payload_digest_mismatch','content_encoding_mismatch',
-                                                'identity_replay_unverified','alternate_replay_unverified')
-                                        ), '') ELSE '' END AS replay_retry_variant
-                                        FROM captures c WHERE c.id IN ("""+fields+""")
-                                        AND c.state IN ('pending','error')""" + (
-                                            " AND (c.state!='error' OR " + automatic_retry_allowed() + ")"
-                                            if not capture_ids else ""), ids)}
-                                    database.executemany("DELETE FROM archive_scout_download_queue WHERE id=?",
-                                                        ((cid,) for cid in ids))
-                                    if config.network.persistent_retries and not capture_ids:
-                                        database.executemany("DELETE FROM archive_scout_ready_retries WHERE capture_id=?",
+                                        if progressive:
+                                            if not fresh_rows:
+                                                break
+                                            row = fresh_rows.popleft()
+                                        else:
+                                            try:
+                                                row = next(row_iter)
+                                            except StopIteration:
+                                                fresh_remaining = 0
+                                                break
+                                            fresh_remaining -= 1
+                                        fresh_admitted += int(row['state'] != 'error')
+                                        rows.append(row)
+                                    if rows:
+                                        ids = [int(row['id']) for row in rows]
+                                        fields = ','.join('?' for _ in ids)
+                                        current = {int(row['id']): row for row in database.execute(f"""
+                                            SELECT c.*, CASE WHEN c.state='error' THEN {text_unavailable()}
+                                                ELSE 0 END AS was_unavailable, CASE WHEN c.state='error' THEN COALESCE((
+                                                SELECT CASE
+                                                    WHEN s.last_category!='identity_replay_unverified'
+                                                    AND NOT EXISTS (SELECT 1 FROM errors e INDEXED BY errors_capture_lookup_idx
+                                                        WHERE e.capture_id=c.id AND e.operation='download'
+                                                        AND e.category='identity_replay_unverified') THEN 'identity'
+                                                    WHEN s.last_category!='alternate_replay_unverified'
+                                                    AND NOT EXISTS (SELECT 1 FROM errors e INDEXED BY errors_capture_lookup_idx
+                                                        WHERE e.capture_id=c.id AND e.operation='download'
+                                                        AND e.category='alternate_replay_unverified') THEN 'alternate'
+                                                    ELSE '' END FROM text_retry_schedule s WHERE s.capture_id=c.id
+                                                AND s.last_category IN ('incomplete_representation',
+                                                    'payload_digest_mismatch','content_encoding_mismatch',
+                                                    'identity_replay_unverified','alternate_replay_unverified')
+                                            ), '') ELSE '' END AS replay_retry_variant
+                                            FROM captures c WHERE c.id IN ("""+fields+""")
+                                            AND c.state IN ('pending','error')""" + (
+                                                " AND (c.state!='error' OR " + automatic_retry_allowed() + ")"
+                                                if not capture_ids else ""), ids)}
+                                        database.executemany("DELETE FROM archive_scout_download_queue WHERE id=?",
                                                             ((cid,) for cid in ids))
-                                    rows = [current[cid] for cid in ids if cid in current]
-                                    database.executemany(
-                                        "UPDATE captures SET state='downloading',download_attempts=download_attempts+1,updated_at=? WHERE id=?",
-                                        ((utc_now(), int(row['id'])) for row in rows))
-                            break
-                        except sqlite3.OperationalError as exc:
-                            from ..scanning.pending import _sqlite_write_busy
-                            if not _sqlite_write_busy(exc):
-                                raise
-                            database.rollback()
-                            parked.extendleft(reversed(rows))
-                            busy_attempts += 1
-                            admission_busy['retries'] += 1
-                            if callback and (busy_attempts == 1 or busy_attempts % 20 == 0):
-                                callback(ProgressEvent('database_wait',
-                                    'SQLite writer busy; unstarted captures retained while queue admission retries.',
-                                    detail={'sqlite_errorcode': getattr(exc, 'sqlite_errorcode', None)}))
-                            if stop_event.wait(min(.5, .05 * busy_attempts)):
-                                raise Stopped
-                finally:
-                    if busy_attempts:
-                        admission_busy['seconds'] += time.monotonic() - admission_started
-                    database.execute(f"PRAGMA busy_timeout={busy_timeout}")
-                for current_row in rows:
-                    row = dict(current_row)
-                    row['turn_id'] = uuid4().hex
-                    futures[pool.submit(measured_fetch, row)] = row
-                    logical_admitted += 1
-                    diagnostics.admitted(row)
+                                        if config.network.persistent_retries and not capture_ids:
+                                            database.executemany("DELETE FROM archive_scout_ready_retries WHERE capture_id=?",
+                                                                ((cid,) for cid in ids))
+                                        rows = [current[cid] for cid in ids if cid in current]
+                                        database.executemany(
+                                            "UPDATE captures SET state='downloading',download_attempts=download_attempts+1,updated_at=? WHERE id=?",
+                                            ((utc_now(), int(row['id'])) for row in rows))
+                                break
+                            except sqlite3.OperationalError as exc:
+                                from ..scanning.pending import _sqlite_write_busy
+                                if not _sqlite_write_busy(exc):
+                                    raise
+                                database.rollback()
+                                parked.extendleft(reversed(rows))
+                                # A writer rollback must not retain endpoint
+                                # credits while sleeping and block other owners.
+                                for reservation in reservations:
+                                    transport.release_replay_slot(reservation)
+                                reservations.clear()
+                                busy_attempts += 1
+                                admission_busy['retries'] += 1
+                                if callback and (busy_attempts == 1 or busy_attempts % 20 == 0):
+                                    callback(ProgressEvent('database_wait',
+                                        'SQLite writer busy; unstarted captures retained while queue admission retries.',
+                                        detail={'sqlite_errorcode': getattr(exc, 'sqlite_errorcode', None)}))
+                                if stop_event.wait(min(.5, .05 * busy_attempts)):
+                                    raise Stopped
+                                if streamed and transport.replay_route_recovery:
+                                    slots = dispatch_capacity() - len(futures)
+                                    reservations.extend(transport.reserve_replay_slots(
+                                        slots, client.host_gate.dispatch_slots(max_inflight)))
+                                    slots = len(reservations)
+                                    if not slots:
+                                        return
+                    finally:
+                        if busy_attempts:
+                            admission_busy['seconds'] += time.monotonic() - admission_started
+                        database.execute(f"PRAGMA busy_timeout={busy_timeout}")
+                    for row_index, current_row in enumerate(rows):
+                        row = dict(current_row)
+                        row['turn_id'] = uuid4().hex
+                        if reservations:
+                            row['_route_permit'] = reservations[0]
+                        try:
+                            future = pool.submit(measured_fetch, row)
+                        except BaseException:
+                            # SQL has committed, but these rows never reached
+                            # the executor. Restore only those known unsent
+                            # claims; already accepted futures must still drain.
+                            with database_write_lock, database:
+                                database.executemany("""UPDATE captures SET state=?,download_attempts=?,updated_at=?
+                                    WHERE id=? AND state='downloading' AND download_attempts=?""",
+                                    ((pending['state'], pending['download_attempts'], utc_now(),
+                                      pending['id'], pending['download_attempts']+1)
+                                     for pending in rows[row_index:]))
+                            raise
+                        if reservations:
+                            reservations.popleft()
+                        futures[future] = row
+                        logical_admitted += 1
+                        diagnostics.admitted(row)
 
+                finally:
+                    for reservation in reservations:
+                        transport.release_replay_slot(reservation)
+
+            stopping = False
+            admission_failure = None
             while futures or fresh_remaining or parked:
                 diagnostics.watchdog.beat('queue admission')
                 if scanner_failures:
                     raise RuntimeError("background scanner failed; acquisition paused with retained bodies recoverable") from scanner_failures[0]
                 if stop_event.is_set():
+                    stopping = True
                     for pending in futures:
                         pending.cancel()
-                    raise Stopped
+                    if not futures:
+                        break
                 if (streamed and not dispatch_suspended and config.rate_limit_max_wait > 0
                         and (fresh_remaining or parked)
                         and client.host_gate.remaining() > config.rate_limit_max_wait
@@ -1251,11 +1328,23 @@ def download_archive(
                         callback(ProgressEvent("download_incomplete",
                             "Server cooldown exceeds the configured wait limit. Unstarted captures remain queued for resume.",
                             detail={"retain_notice": True}))
-                if not dispatch_suspended:
+                if not (dispatch_suspended or stopping):
                     refill_started = time.monotonic()
-                    submit_available()
+                    try:
+                        submit_available()
+                    except Stopped:
+                        stopping = True
+                        stop_event.set()
+                        for pending in futures:
+                            pending.cancel()
+                    except Exception as exc:
+                        admission_failure = exc
+                        stopping = True
+                        stop_event.set()
+                        for pending in futures:
+                            pending.cancel()
                     observe_owner('refill', time.monotonic() - refill_started)
-                if not futures and dispatch_suspended:
+                if not futures and (dispatch_suspended or stopping):
                     break
                 if not futures and (fresh_remaining or parked):
                     if progressive and fresh_remaining and not fresh_rows and not parked and dispatch_capacity() > 0:
@@ -1306,6 +1395,8 @@ def download_archive(
                 for future in done:
                     diagnostics.watchdog.beat('outcome processing')
                     row = futures.pop(future)
+                    if row.get('_route_permit') is not None:
+                        transport.release_replay_slot(row['_route_permit'])
                     outcome_started = time.monotonic()
                     with finished_lock:
                         finished = finished_at.pop(int(row['id']), outcome_started)
@@ -1337,7 +1428,7 @@ def download_archive(
                         outcome_state = 'downloaded_unscanned'
                         if scanner_thread is not None:
                             scanner_wakeup.set()
-                        diagnostics.saved(row, result.get('replay_retry_variant'))
+                        diagnostics.saved(row, result.get('replay_retry_variant'), backend=result.get('backend'))
                         if "analyses" in result:
                             matched += int(any(
                                 int(analysis.get("score") or 0) >= config.minimum_score
@@ -1347,8 +1438,8 @@ def download_archive(
                     except ReplayDispatchDeferred:
                         with database_write_lock, database:
                             database.execute("""UPDATE captures SET state=?,download_attempts=?,updated_at=?
-                                WHERE id=? AND state='downloading'""",
-                                (row['state'], row['download_attempts'], utc_now(), row['id']))
+                                WHERE id=? AND state='downloading' AND download_attempts=?""",
+                                (row['state'], row['download_attempts'], utc_now(), row['id'], row['download_attempts']+1))
                         parked.append(row)
                         dispatch_deferrals += 1
                         continue
@@ -1415,15 +1506,30 @@ def download_archive(
                                 # Exponentiating it again stalls a repeatedly rejected tail URL.
                                 config.network.retry_base_seconds,
                                 config.network.retry_max_seconds,
-                                not_before=time.time()+float(getattr(exc, "waited", 0) or 0), stage_ready=not progressive)
+                                not_before=(float(exc.not_before_epoch) if getattr(exc, 'not_before_epoch', None) is not None
+                                            else time.time()+float(getattr(exc, "waited", 0) or 0)), stage_ready=not progressive)
                         if callback:
                             callback(ProgressEvent("rate_limit",
                                 f"HTTP {exc.status}. Shared pause {client.host_gate.remaining():.1f}s. "
                                 "Capture checkpointed. Local scanning continues."))
-                    except Stopped:
+                    except (Stopped, concurrent.futures.CancelledError) as exc:
+                        # Stop cancels admission, not owner accounting. Drain
+                        # completed results and their receipts before returning.
+                        # Never refund an ambiguous or already answered call.
+                        refund = (future.cancelled() or getattr(exc, 'request_not_started', False) is True
+                                  or getattr(exc, 'proven_no_request_sent', False) is True)
                         with database_write_lock, database:
-                            database.execute("UPDATE captures SET state='pending',updated_at=? WHERE id=?", (utc_now(), row["id"]))
-                        raise
+                            database.execute("""UPDATE captures SET state=?,download_attempts=?,updated_at=?
+                                WHERE id=? AND state='downloading' AND download_attempts=?""",
+                                (row['state'], row['download_attempts'] + int(not refund), utc_now(),
+                                 row['id'], row['download_attempts']+1))
+                        cancelled_before_request += int(refund)
+                        cancelled_after_request += int(not refund)
+                        diagnostics.capture_outcome(row,
+                            'cancelled_before_request' if refund else 'cancelled_after_request', exc)
+                        stopping = True
+                        stop_event.set()
+                        continue
                     except RedirectPolicyError as exc:
                         if exc.category != "redirect_skipped":
                             # Live/unapproved destinations remain explicit
@@ -1603,9 +1709,22 @@ def download_archive(
                             )
                         )
                     observe_owner('callback', time.monotonic() - callback_started)
+            if admission_failure is not None:
+                raise admission_failure
+            if stopping or stop_event.is_set():
+                raise Stopped
     finally:
         keep_awake.close()
         batch_failure = sys.exc_info()[1]
+        if 'futures' in locals() and futures:
+            # An unrelated owner error can bypass normal draining. Credits
+            # remain occupied until their workers really terminate.
+            for future in futures:
+                future.cancel()
+            concurrent.futures.wait(futures)
+            for row in futures.values():
+                if row.get('_route_permit') is not None:
+                    transport.release_replay_slot(row['_route_permit'])
         batch_phase = "stopped" if isinstance(batch_failure, Stopped) else "failed" if batch_failure else "batch_finished"
         cleanup_started = time.monotonic()
         diagnostics.watchdog.beat('scanner and transport cleanup')

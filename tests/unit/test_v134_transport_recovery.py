@@ -446,7 +446,7 @@ class PauseThrottleEvidenceTests(unittest.TestCase):
             def do_GET(self):
                 requests.append(self.path)
                 self.send_response(int(self.path[1:]))
-                self.send_header('Retry-After', '60')
+                self.send_header('Retry-After', '600')
                 # The body is intentionally unusable: the explicit control
                 # response must reach HostGate before body/clock validation.
                 self.send_header('Content-Encoding', 'gzip')
@@ -499,7 +499,9 @@ class PauseThrottleEvidenceTests(unittest.TestCase):
                                 self.assertEqual(len(pauses), 1)
                                 self.assertFalse(turn.proven_no_request_sent)
                                 self.assertEqual(gate.snapshot()['reason'], f'HTTP {status}')
-                                self.assertEqual(gate.snapshot()['remaining_pause'], 60)
+                                # Restriction starts when headers arrive. The
+                                # simulated 150 s pause must not restart it.
+                                self.assertEqual(gate.snapshot()['remaining_pause'], 450)
                                 self.assertTrue(gate.snapshot()['probe_required'])
                                 self.assertEqual(gate.dispatch_slots(10), 0)
                                 later = replay_turn.set(ReplayTurn(20, pause_monitor=monitor))

@@ -377,6 +377,7 @@ _DIAGNOSTIC_HEADERS = frozenset({
     'retry-after', 'memento-datetime', 'x-archive-orig-content-encoding',
     'x-archive-orig-content-length', 'x-archive-src',
     'content-range', 'server', 'via', 'date', 'age', 'cf-ray', 'x-app-server',
+    'connection', 'keep-alive',
 })
 
 
@@ -697,9 +698,10 @@ def _resume_partial_httpx(backend, url: str, headers: dict, destination: Path,
     if strong_etag:
         request_headers["If-Range"] = strong_etag
     started = time.monotonic()
+    _backend_attempted(url)
     with backend.client.stream("GET", url, headers=request_headers, follow_redirects=False) as response:
         status = int(response.status_code)
-        _backend_received_headers(status)
+        _backend_response_headers(status, response.headers)
         if status != 206:
             if status in {429, 503}:
                 raise RuntimeError(f"Range recovery returned HTTP {status}; prefix preserved")
@@ -812,14 +814,56 @@ class _BackendControls:
     headers_callback: Callable[[int], None] | None = None
     request_calls: int = 0
     headers_received: int = 0
+    before_request: Callable[[str], None] | None = None
+    response_headers_callback: Callable[[int, dict], None] | None = None
+    connection_callback: Callable[[str, int], None] | None = None
+    call_serial: int = 0
+    call_has_headers: bool = False
+    call_connection_observed: bool = False
+    response_fields: dict | None = None
 
 
 _backend_controls: ContextVar[_BackendControls | None] = ContextVar("backend_controls", default=None)
+_physical_call_serial = itertools.count(1)
+
+
+def _connection_observation(event: str, amount: int = 1) -> None:
+    controls = _backend_controls.get()
+    if controls is not None and controls.connection_callback is not None:
+        controls.connection_callback(event, amount)
+
+
+@dataclass(slots=True)
+class _ConnectionUse:
+    """State belongs to a live connection, never an unbounded socket registry."""
+    last_call_serial: int = 0
+    used: bool = False
+
+
+def _backend_connection_used(state: _ConnectionUse) -> None:
+    controls = _backend_controls.get()
+    if controls is None or not controls.call_serial:
+        return
+    controls.call_connection_observed = True
+    if state.last_call_serial == controls.call_serial:
+        return
+    _connection_observation('connection_uses')
+    _connection_observation('reused_connection_uses' if state.used else 'new_connection_uses')
+    state.last_call_serial = controls.call_serial
+    state.used = True
 
 
 def _backend_attempted(url: str) -> None:
     controls = _backend_controls.get()
     if controls is not None:
+        if controls.before_request is not None:
+            controls.before_request(url)
+        controls.call_serial = next(_physical_call_serial)
+        controls.call_has_headers = False
+        controls.call_connection_observed = False
+        controls.response_fields = None
+        controls.response_status = None
+        _connection_observation('request_calls')
         controls.request_calls += 1
         if controls.request_callback is not None:
             controls.request_callback()
@@ -846,27 +890,57 @@ def _backend_peer(get_address) -> None:
 
 def _managed_redirects() -> bool:
     controls = _backend_controls.get()
-    return controls is not None and (controls.pacer is not None or controls.permit_checker is not None)
+    # Every physical hop needs its own observation and permit recheck, even
+    # when the caller has configured zero pacing delay.
+    return controls is not None
+
+
+def _backend_response_headers(status: int, fields) -> None:
+    controls = _backend_controls.get()
+    if controls is not None:
+        controls.response_fields = {
+            str(key).lower(): str(value)[:500] for key, value in fields.items()
+            if str(key).lower() in {'retry-after', 'connection', 'keep-alive'}
+        }
+    _backend_received_headers(status)
 
 
 def _backend_received_headers(status: int) -> None:
     controls = _backend_controls.get()
-    if controls is None or not 200 <= status <= 599:
+    if controls is None or not 200 <= status <= 599 or controls.call_has_headers:
         return
+    controls.call_has_headers = True
     controls.response_status = status
+    fields = controls.response_fields or {}
+    _connection_observation('response_headers')
+    _connection_observation('headers_' + str(status))
+    if not controls.call_connection_observed:
+        _connection_observation('connection_use_unobserved_headers')
+    connection = {value.strip().casefold() for value in fields.get('connection', '').split(',')}
+    if 'close' in connection:
+        _connection_observation('headers_connection_close')
+    if 'keep-alive' in connection:
+        _connection_observation('headers_connection_keep_alive')
+    if 'keep-alive' in fields:
+        _connection_observation('headers_keep_alive_present')
     controls.headers_received += 1
-    if controls.headers_callback is not None:
-        controls.headers_callback(status)
     active_turn = replay_turn.get()
     if active_turn is not None:
         active_turn.response_headers_received += 1
     if controls.capture_diagnostics:
         controls.diagnostic_status = status
+    # Record the physical fact even if a control callback fails. Apply the
+    # actual service restriction before health votes or recovery releases can
+    # authorize another request. Keep the legacy status-only callback.
+    if controls.response_headers_callback is not None:
+        controls.response_headers_callback(status, fields)
+    if controls.response_callback is not None:
+        controls.response_callback(status)
+    if controls.headers_callback is not None:
+        controls.headers_callback(status)
     if controls.on_headers is not None:
         controls.on_headers()
         controls.on_headers = None
-    if controls.response_callback is not None:
-        controls.response_callback(status)
 
 
 def _response_error(exc):
@@ -894,8 +968,9 @@ def _pace_redirect_hop(stop_event: threading.Event) -> None:
 
 
 class _TimedNetworkStream:
-    def __init__(self, stream):
+    def __init__(self, stream, connection_use=None):
         self.stream = stream
+        self.connection_use = connection_use or _ConnectionUse()
 
     def read(self, max_bytes, timeout=None):
         remaining = replay_timeout()
@@ -908,11 +983,12 @@ class _TimedNetworkStream:
             raise
 
     def write(self, buffer, timeout=None):
+        _backend_connection_used(self.connection_use)
         self.stream.write(buffer, timeout=replay_timeout(timeout))
 
     def start_tls(self, ssl_context, server_hostname=None, timeout=None):
         return _TimedNetworkStream(self.stream.start_tls(
-            ssl_context, server_hostname, timeout=replay_timeout(timeout)))
+            ssl_context, server_hostname, timeout=replay_timeout(timeout)), self.connection_use)
 
     def get_extra_info(self, info):
         return self.stream.get_extra_info(info)
@@ -927,10 +1003,12 @@ class _TimedNetworkBackend:
 
     def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
         controls = _backend_controls.get()
-        if controls is not None and controls.capture_diagnostics:
+        if controls is not None:
             controls.dial_target = (host.decode('ascii', 'replace') if isinstance(host, bytes) else str(host), port)
+        _connection_observation('tcp_connect_attempts')
         stream = self.backend.connect_tcp(host, port, timeout=replay_timeout(timeout),
                                           local_address=local_address, socket_options=socket_options)
+        _connection_observation('tcp_connect_succeeded')
         return _TimedNetworkStream(stream)
 
     def connect_unix_socket(self, path, timeout=None, socket_options=None):
@@ -1002,7 +1080,7 @@ class HttpxBackend:
                 stream = getattr(response, 'extensions', {}).get('network_stream')
                 if stream is not None:
                     _backend_peer(lambda: stream.get_extra_info('server_addr'))
-                _backend_received_headers(int(response.status_code))
+                _backend_response_headers(int(response.status_code), response.headers)
                 location = response.headers.get("Location")
                 if response.status_code in {301,302,303,307,308} and not location and redirect_validator:
                     redirect_validator(current_url, current_url)
@@ -1050,11 +1128,15 @@ class HttpxBackend:
     ) -> TransportFileResponse:
         ensure_frozen_bundle_available()
         if retain_partial and destination.exists() and _partial_metadata_path(destination).exists():
+            controls = _backend_controls.get()
+            calls_before = controls.request_calls if controls is not None else 0
             resumed = _resume_partial_httpx(
                 self, url, headers, destination, max_bytes, stop_event, expected_digest
             )
             if resumed is not None:
                 return resumed
+            if controls is not None and controls.request_calls > calls_before:
+                _pace_redirect_hop(stop_event)
         started = time.monotonic()
         # Range requires byte-identity: never retain compressed representations.
         request_headers = dict(headers)
@@ -1072,7 +1154,7 @@ class HttpxBackend:
             stream = getattr(response, 'extensions', {}).get('network_stream')
             if stream is not None:
                 _backend_peer(lambda: stream.get_extra_info('server_addr'))
-            _backend_received_headers(int(response.status_code))
+            _backend_response_headers(int(response.status_code), response.headers)
             if (redirect_validator or _managed_redirects()) and int(response.status_code) in {301,302,303,307,308}:
                 location = response.headers.get("location")
                 if not location:
@@ -1183,8 +1265,32 @@ def _timed_urllib3_pools(manager):
     # managers keep their own connection classes and TLS behavior.
     pools = {}
     for scheme, pool in manager.pool_classes_by_scheme.items():
+        base_connection = pool.ConnectionCls
+
+        def _new_conn(self, _base=base_connection._new_conn):
+            controls = _backend_controls.get()
+            if controls is not None:
+                controls.dial_target = (str(self.host), self.port)
+            _connection_observation('tcp_connect_attempts')
+            sock = _base(self)
+            _connection_observation('tcp_connect_succeeded')
+            self._scout_connection_use = _ConnectionUse()
+            return sock
+
+        def request(self, *args, _base=base_connection.request, **kwargs):
+            state = getattr(self, '_scout_connection_use', None)
+            if self.sock is not None and state is not None:
+                _backend_connection_used(state)
+            try:
+                return _base(self, *args, **kwargs)
+            finally:
+                state = getattr(self, '_scout_connection_use', None)
+                if self.sock is not None and state is not None:
+                    _backend_connection_used(state)
+
         connection = type("Timed" + pool.ConnectionCls.__name__, (pool.ConnectionCls,),
-                          {"response_class": _TimedUrllib3Response})
+                          {"response_class": _TimedUrllib3Response,
+                           "_new_conn": _new_conn, "request": request})
         pools[scheme] = type("Timed" + pool.__name__, (pool,), {"ConnectionCls": connection})
     manager.pool_classes_by_scheme = pools
     return manager
@@ -1281,7 +1387,7 @@ class Urllib3Backend:
                 _backend_peer(lambda: response.connection.sock.getpeername())
                 if int(response.status) not in {301, 302, 303, 307, 308}:
                     break
-                _backend_received_headers(int(response.status))
+                _backend_response_headers(int(response.status), response.headers)
                 location = response.headers.get("Location")
                 if not location:
                     if redirect_validator:
@@ -1298,7 +1404,7 @@ class Urllib3Backend:
                 raise RuntimeError(f"too many redirects: {url}")
 
             assert response is not None
-            _backend_received_headers(int(response.status))
+            _backend_response_headers(int(response.status), response.headers)
             if int(response.status) in {429, 503}:
                 fields = _copy_headers(response.headers.items())
                 status = int(response.status)
@@ -1368,7 +1474,7 @@ class Urllib3Backend:
                 _backend_peer(lambda: response.connection.sock.getpeername())
                 if int(response.status) not in {301, 302, 303, 307, 308}:
                     break
-                _backend_received_headers(int(response.status))
+                _backend_response_headers(int(response.status), response.headers)
                 location = response.headers.get("Location")
                 if not location:
                     if redirect_validator:
@@ -1385,7 +1491,7 @@ class Urllib3Backend:
             else:
                 raise RuntimeError(f"too many redirects: {url}")
             assert response is not None
-            _backend_received_headers(int(response.status))
+            _backend_response_headers(int(response.status), response.headers)
             fields = _copy_headers(response.headers.items())
             _check_full_range(int(response.status), fields)
             if int(response.status) in {429, 503}:
@@ -1448,6 +1554,18 @@ class CurlBackend:
             return None
         return {key: value for key, value in os.environ.items()
                 if key.casefold() not in {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}}
+
+    @staticmethod
+    def _connection_report(stdout: str) -> None:
+        # A process has no pool shared with earlier calls. num_connects counts
+        # successful new connections, not attempted dials or rejected SYNs.
+        # Killing a control response can prevent write-out; keep that unknown.
+        lines = stdout.splitlines()
+        if len(lines) >= 3 and lines[-3].isdigit():
+            _connection_observation('curl_connection_reports')
+            _connection_observation('curl_connections_reported', int(lines[-3]))
+        else:
+            _connection_observation('curl_connection_reports_unavailable')
 
     @staticmethod
     def _early_control_status(path: Path, *, redirects: bool = False,
@@ -1562,7 +1680,7 @@ class CurlBackend:
                 "--output",
                 str(body_path),
                 "--write-out",
-                "%{http_code}\n%{url_effective}",
+                "%{num_connects}\n%{http_code}\n%{url_effective}",
             ]
             if not follow_redirects:
                 command.remove("--location")
@@ -1578,13 +1696,14 @@ class CurlBackend:
                 text=True,
                 creationflags=creationflags, env=self._curl_environment(),
             )
+            _connection_observation('curl_process_calls')
             early_control = None
             headers_observed = False
             while proc.poll() is None:
                 if not headers_observed:
                     received = self._early_control_status(header_path, any_status=True)
                     if received is not None:
-                        _backend_received_headers(received[0])
+                        _backend_response_headers(received[0], received[1])
                         headers_observed = True
                 early_control = self._early_control_status(header_path, redirects=not follow_redirects)
                 if early_control is not None:
@@ -1593,12 +1712,14 @@ class CurlBackend:
                 if stop_event.wait(0.2):
                     proc.kill()
                     proc.wait(timeout=5)
+                    _connection_observation('curl_connection_reports_unavailable')
                     raise Stopped
             stdout, stderr = proc.communicate()
+            self._connection_report(stdout)
             if not headers_observed:
                 received = self._early_control_status(header_path, any_status=True, process_finished=True)
                 if received is not None:
-                    _backend_received_headers(received[0])
+                    _backend_response_headers(received[0], received[1])
             if early_control is None:
                 # A short redirect can finish (or close its irrelevant body)
                 # between polls. Its headers still take priority over curl's
@@ -1655,7 +1776,7 @@ class CurlBackend:
                 "--silent", "--show-error", "--connect-timeout", str(max(.001, replay_timeout(self.connect_timeout))),
                 "--max-time", str(max(.001, replay_timeout(self.connect_timeout + self.read_timeout))),
                 "--max-filesize", str(int(max_bytes)), "--dump-header", str(header_path),
-                "--output", str(raw_path), "--write-out", "%{http_code}\n%{url_effective}",
+                "--output", str(raw_path), "--write-out", "%{num_connects}\n%{http_code}\n%{url_effective}",
             ]
             if redirect_validator or _managed_redirects():
                 command.remove("--location")
@@ -1668,13 +1789,14 @@ class CurlBackend:
                 command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                 creationflags=creationflags, env=self._curl_environment(),
             )
+            _connection_observation('curl_process_calls')
             early_control = None
             headers_observed = False
             while proc.poll() is None:
                 if not headers_observed:
                     received = self._early_control_status(header_path, any_status=True)
                     if received is not None:
-                        _backend_received_headers(received[0])
+                        _backend_response_headers(received[0], received[1])
                         headers_observed = True
                 early_control = self._early_control_status(header_path,
                     redirects=bool(redirect_validator or _managed_redirects()))
@@ -1684,13 +1806,15 @@ class CurlBackend:
                 if stop_event.wait(0.2):
                     proc.kill()
                     proc.wait(timeout=5)
+                    _connection_observation('curl_connection_reports_unavailable')
                     destination.unlink(missing_ok=True)
                     raise Stopped
             stdout, stderr = proc.communicate()
+            self._connection_report(stdout)
             if not headers_observed:
                 received = self._early_control_status(header_path, any_status=True, process_finished=True)
                 if received is not None:
-                    _backend_received_headers(received[0])
+                    _backend_response_headers(received[0], received[1])
             if early_control is None:
                 early_control = self._early_control_status(header_path,
                     redirects=bool(redirect_validator or _managed_redirects()),
@@ -1759,12 +1883,23 @@ class CurlBackend:
                 preview=preview, backend=self.name, elapsed=time.monotonic() - started,
             )
 
+from .replay_recovery import (
+    RoutePermit, endpoint_key, reserve_shared_replay_route, shared_replay_route,
+)
+from .observations import BackendObservations
+
+
+_route_permit_context: ContextVar[RoutePermit | None] = ContextVar('replay_route_permit', default=None)
+
+
 @dataclass(frozen=True, slots=True)
 class _BackendTurn:
     name: str
     generation: int
     probe: bool = False
     replay_recovery_incident: int | None = None
+    lease_serial: int | None = None
+    route_permit: RoutePermit | None = None
 
 
 class ResilientTransport:
@@ -1772,9 +1907,10 @@ class ResilientTransport:
 
     Auto mode prefers httpx because it honors operating-system proxy settings,
     falls back to urllib3 for a second independent Python stack, and finally uses
-    the operating system's curl implementation when available. Network failures
-    temporarily cool down only the failing backend; HTTP status responses are
-    returned to the caller so Wayback-specific retry policy remains centralized.
+    the operating system's curl implementation when available. Library-specific
+    failures cool down that backend. Persistent replay setup refusals share an
+    endpoint coordinator, so swapping libraries does not multiply refused
+    requests. HTTP restrictions remain owned by the caller's shared host gate.
     """
 
     BACKEND_RECOVERY_SECONDS = 30.0
@@ -1804,9 +1940,16 @@ class ResilientTransport:
         self.probe_started: dict[str, float] = {}
         self.backend_generations: dict[str, int] = {}
         self.connection_failure_streaks: dict[str, int] = {}
+        self.probe_serials: dict[str, int] = {}
+        self.next_probe_serial = 0
         self.backend_waiters = 0
         self.cooldown_until: dict[str, float] = {}
         self.replay_route_recovery = False
+        self.replay_endpoint = None
+        self.replay_endpoint_url = None
+        self.trust_environment = bool(trust_env)
+        self.worker_ceiling = max(1, int(pool_size))
+        self.connection_observations = BackendObservations()
         self.replay_recovery_incidents = 0
         self.replay_confirmations_remaining = 0
         self.replay_probe_not_before = 0.0
@@ -1847,6 +1990,58 @@ class ResilientTransport:
     def close(self) -> None:
         for backend in self.backends.values():
             backend.close()
+        route = getattr(self, 'replay_endpoint', None)
+        if route is not None:
+            route.detach(self)
+
+    def bind_replay_endpoint(self, url: str) -> None:
+        if not self.replay_route_recovery:
+            return
+        previous = getattr(self, 'replay_endpoint', None)
+        self.replay_endpoint_url = url
+        self.replay_endpoint = shared_replay_route(url, owner=self)
+        if previous is not None and previous is not self.replay_endpoint:
+            previous.detach(self)
+        self.replay_endpoint.configure(self.BACKEND_RECOVERY_SECONDS)
+
+    def reserve_replay_slots(self, count: int, ceiling: int) -> list[RoutePermit]:
+        if not self.replay_route_recovery or self.replay_endpoint is None:
+            return []
+        return self.replay_endpoint.reserve(count, ceiling)
+
+    @staticmethod
+    def release_replay_slot(permit: RoutePermit | None) -> None:
+        if isinstance(permit, RoutePermit):
+            permit.route.release(permit)
+
+    def _enter_route(self, url):
+        if not getattr(self, 'replay_route_recovery', False):
+            return None, None, False
+        replay = replay_turn.get()
+        permit = getattr(replay, 'route_permit', None)
+        owned = permit is None
+        if owned:
+            # Standalone transport users reserve here. Persistent acquisition
+            # reserves before its SQL claim and passes the same credit through.
+            permits = reserve_shared_replay_route(url, self.worker_ceiling, self.BACKEND_RECOVERY_SECONDS)
+            if not permits:
+                if replay is not None and replay.physical_request_calls:
+                    raise ReplayTurnInterrupted('endpoint recovery deferred a later replay call')
+                raise ReplayDispatchDeferred('endpoint replay recovery is waiting for its sole probe')
+            permit = permits[0]
+        if not isinstance(permit, RoutePermit) or not permit.route.valid(permit):
+            if owned:
+                self.release_replay_slot(permit)
+            if replay is not None and replay.physical_request_calls:
+                raise ReplayTurnInterrupted('endpoint admission changed after an earlier replay call')
+            raise ReplayDispatchDeferred('endpoint admission changed before replay dispatch')
+        return permit, _route_permit_context.set(permit), owned
+
+    def _leave_route(self, permit, token, owned):
+        if token is not None:
+            _route_permit_context.reset(token)
+        if owned:
+            self.release_replay_slot(permit)
 
     def _ordered_names(self) -> list[str]:
         with self.lock:
@@ -1854,6 +2049,10 @@ class ResilientTransport:
         return sorted(self.order, key=lambda name: name != preferred)
 
     def snapshot(self) -> dict[str, object]:
+        route = getattr(self, 'replay_endpoint', None)
+        route_state = route.snapshot() if route is not None else {}
+        observations = getattr(self, 'connection_observations', None)
+        connection_state = observations.snapshot() if observations is not None else {}
         with self.condition:
             now = time.monotonic()
             return {
@@ -1880,9 +2079,14 @@ class ResilientTransport:
                 "proven_unsent_failures": getattr(self, 'proven_unsent_failures', 0),
                 "request_counter_semantics": 'Backend request calls, including redirect hops; '
                                              'not TCP connections or confirmed wire sends.',
+                'connection_observations': connection_state,
+                **route_state,
             }
 
     def dispatch_slots(self, slots: int) -> int:
+        route = getattr(self, 'replay_endpoint', None)
+        if route is not None:
+            slots = route.ceiling(slots)
         with self.condition:
             now = time.monotonic()
             if getattr(self, 'replay_confirmations_remaining', 0):
@@ -1905,6 +2109,9 @@ class ResilientTransport:
         if not hasattr(self, "backend_generations"):
             self.backend_generations = {}
             self.probe_started = {}
+        if not hasattr(self, 'probe_serials'):
+            self.probe_serials = {}
+            self.next_probe_serial = 0
         while True:
             if stop_event.is_set():
                 raise Stopped
@@ -1922,15 +2129,12 @@ class ResilientTransport:
                         if incident is not None:
                             self.recovery_probes.add(route)
                             self.probe_started[route] = now
-                        return _BackendTurn(route, self.backend_generations.get(route, 0),
-                                            probe=incident is not None,
-                                            replay_recovery_incident=incident)
+                        return self._make_backend_turn(route, incident is not None, incident)
                 for route in available:
                     if self.cooldown_until[route] <= now and route not in self.recovery_probes:
                         self.recovery_probes.add(route)
                         self.probe_started[route] = now
-                        return _BackendTurn(route, self.backend_generations.get(route, 0), probe=True,
-                                            replay_recovery_incident=incident)
+                        return self._make_backend_turn(route, True, incident)
                 if not wait:
                     return None
                 self.backend_waiters += 1
@@ -1941,22 +2145,52 @@ class ResilientTransport:
             if permit_checker is not None and not permit_checker():
                 raise PermitRevoked("host permit expired while waiting for a backend")
 
+    def _make_backend_turn(self, name, probe, incident):
+        serial = None
+        if probe:
+            self.next_probe_serial += 1
+            serial = self.next_probe_serial
+            self.probe_serials[name] = serial
+        return _BackendTurn(name, self.backend_generations.get(name, 0), probe,
+                            incident, serial, _route_permit_context.get())
+
+    def _backend_turn_current(self, turn):
+        if turn.route_permit is not None and not turn.route_permit.route.valid(turn.route_permit):
+            return False
+        with self.condition:
+            if self.backend_generations.get(turn.name, 0) != turn.generation:
+                return False
+            owns_probe = (turn.probe and getattr(self, 'probe_serials', {}).get(turn.name) == turn.lease_serial)
+            return not ((turn.probe or turn.name in self.recovery_probes) and not owns_probe)
+
     def _backend_result(self, turn: _BackendTurn, succeeded: bool | None, *, replied=False) -> bool:
         name = turn.name
+        if turn.route_permit is not None and not turn.route_permit.route.valid(turn.route_permit):
+            # Retire only this obsolete lease; it must never strand a backend
+            # or release a replacement lease with the same backend name.
+            with self.condition:
+                if (turn.probe and self.backend_generations.get(name, 0) == turn.generation
+                        and getattr(self, 'probe_serials', {}).get(name) == turn.lease_serial):
+                    self.recovery_probes.discard(name)
+                    self.probe_started.pop(name, None)
+                    self.probe_serials.pop(name, None)
+                    self.condition.notify_all()
+            return False
         with self.condition:
             if not hasattr(self, 'connection_failure_streaks'):
                 self.connection_failure_streaks = {}
             current = self.backend_generations.get(name, 0)
+            owns_probe = (turn.probe and getattr(self, 'probe_serials', {}).get(name) == turn.lease_serial)
+            if current != turn.generation or ((turn.probe or name in self.recovery_probes) and not owns_probe):
+                # Fence *all* scheduling side effects, even when the newer
+                # generation has not yet reserved its probe. Physical counters
+                # and already-received response bodies remain independently valid.
+                return False
             if succeeded is True:
                 if replied:
                     self.last_replay_answer_at = time.monotonic()
                 changed = self.last_success != name
                 self.last_success = name
-                if name in self.recovery_probes and not (turn.probe and current == turn.generation):
-                    # A late response is useful reachability evidence, but it
-                    # does not own the newer exclusive probe's reservation.
-                    self.condition.notify_all()
-                    return changed
                 if (replied and getattr(self, 'replay_confirmations_remaining', 0)
                         and turn.replay_recovery_incident == self.replay_recovery_incidents
                         and current == turn.generation):
@@ -1967,6 +2201,7 @@ class ResilientTransport:
                 self.cooldown_until.pop(name, None)
                 self.recovery_probes.discard(name)
                 self.probe_started.pop(name, None)
+                getattr(self, 'probe_serials', {}).pop(name, None)
                 if recovering:
                     self.backend_generations[name] = current + 1
                 self.condition.notify_all()
@@ -1976,6 +2211,7 @@ class ResilientTransport:
             if turn.probe:
                 self.recovery_probes.discard(name)
                 self.probe_started.pop(name, None)
+                getattr(self, 'probe_serials', {}).pop(name, None)
             if succeeded is False:
                 streak = self.connection_failure_streaks.get(name, 0) + 1
                 self.connection_failure_streaks[name] = min(streak, self.CONNECTION_FAILURE_THRESHOLD)
@@ -2003,7 +2239,8 @@ class ResilientTransport:
         if self._backend_result(turn, True, replied=True) and self.callback:
             self.callback(f"Network backend: {turn.name}")
 
-    def _backend_turns(self, stop_event, permit_checker, *, pinned=None, response_callback=None):
+    def _backend_turns(self, stop_event, permit_checker, *, pinned=None, response_callback=None,
+                       response_headers_callback=None):
         attempted = set()
         while len(attempted) < 2:
             names = [name for name in (pinned or self._ordered_names()) if name not in attempted]
@@ -2014,18 +2251,22 @@ class ResilientTransport:
                                        wait=not attempted and replay is None, permit_checker=permit_checker)
             if turn is None:
                 if not attempted and replay is not None:
-                    if replay.deadline is not None:
+                    if replay.physical_request_calls:
                         raise ReplayTurnInterrupted("text replay interrupted by backend recovery; retry scheduled")
                     raise ReplayDispatchDeferred("network backends are waiting for recovery")
                 return
-            context = self._start_backend(turn, len(attempted), stop_event, permit_checker, response_callback)
+            context = self._start_backend(turn, len(attempted), stop_event, permit_checker,
+                                           response_callback, response_headers_callback)
             if context is not None:
                 attempted.add(turn.name)
                 yield turn, context
+                if turn.route_permit is not None and turn.route_permit.probe:
+                    return  # One physical backend attempt for an endpoint probe.
                 if replay is not None and getattr(self, 'replay_confirmations_remaining', 0):
                     return
 
-    def _start_backend(self, turn, attempt_number, stop_event, permit_checker, response_callback=None):
+    def _start_backend(self, turn, attempt_number, stop_event, permit_checker, response_callback=None,
+                       response_headers_callback=None):
         pacer = getattr(self, "physical_pacer", None) or getattr(self, "fallback_pacer", None)
         try:
             if pacer is not None and (getattr(self, "physical_pacer", None) is not None or attempt_number):
@@ -2034,6 +2275,8 @@ class ResilientTransport:
                 raise PermitRevoked("host permit expired before the physical request")
             if stop_event.is_set():
                 raise Stopped
+            if turn.route_permit is not None and not turn.route_permit.route.valid(turn.route_permit):
+                self._route_deferred()
         except BaseException:
             self._backend_result(turn, None)
             raise
@@ -2047,14 +2290,74 @@ class ResilientTransport:
             except (ReplayTurnExpired, ReplayPauseInterrupted):
                 self._backend_result(turn, None)
                 raise
-        on_headers = lambda: self._backend_reachable(turn)
+        permission = [turn]
+
+        def before_request(url):
+            if stop_event.is_set():
+                raise Stopped
+            if permit_checker is not None and not permit_checker():
+                raise PermitRevoked('host permit expired immediately before the physical request')
+            current = permission[0]
+            if not self._backend_turn_current(current):
+                self._route_deferred()
+            if current.route_permit is not None and not current.route_permit.route.started(current.route_permit):
+                self._route_deferred()
+
+        def on_headers():
+            current = permission[0]
+            was_current = self._backend_turn_current(current)
+            self._backend_reachable(current)
+            if was_current:
+                # A probe's own successful response retires its backend lease.
+                # The same logical turn may still follow a permitted redirect;
+                # only its own transition grants this continuation generation.
+                with self.condition:
+                    generation = self.backend_generations.get(current.name, 0)
+                    if generation != current.generation and current.name not in self.recovery_probes:
+                        permission[0] = _BackendTurn(current.name, generation,
+                            route_permit=current.route_permit)
+
+        def received_headers(status):
+            self._count_headers(status)
+            current = permission[0]
+            permit = current.route_permit
+            if permit is None:
+                return
+            if status in {429, 503}:
+                # The first-header callback has already persisted the actual
+                # host restriction. Controls remain authoritative even when
+                # this response belongs to an obsolete scheduling generation.
+                if permit_checker is not None and not permit_checker():
+                    permit.route.control()
+                return
+            if self._backend_turn_current(current):
+                permit.route.header(permit, status)
+
+        observations = getattr(self, 'connection_observations', None)
         controls = _BackendControls(pacer, permit_checker, on_headers, response_callback,
                                     capture_diagnostics=getattr(self, 'error_run', None) is not None,
                                     request_callback=self._count_request,
-                                    headers_callback=self._count_headers)
+                                    headers_callback=received_headers,
+                                    before_request=before_request,
+                                    response_headers_callback=response_headers_callback,
+                                    connection_callback=(None if observations is None else
+                                        lambda event, amount=1: observations.note(turn.name, event, amount)))
         with self.condition:
             self.physical_backend_attempts = getattr(self, 'physical_backend_attempts', 0) + 1
         return _backend_controls.set(controls)
+
+    @staticmethod
+    def _route_deferred():
+        active = replay_turn.get()
+        controls = _backend_controls.get()
+        if active is None and _route_permit_context.get() is None:
+            # Ordinary CDX/media callers already retry revoked permits; keep
+            # the replay owner's parked-claim protocol scoped to replay.
+            raise PermitRevoked('backend admission changed before the physical request')
+        if ((active is not None and active.physical_request_calls)
+                or (controls is not None and controls.request_calls)):
+            raise ReplayTurnInterrupted('replay admission changed after an earlier physical request')
+        raise ReplayDispatchDeferred('replay admission changed before the physical request')
 
     def _count_request(self):
         with self.condition:
@@ -2083,6 +2386,12 @@ class ResilientTransport:
         active_turn = replay_turn.get()
         interruption = active_turn.pause_evidence() if active_turn is not None else None
         phase = phase or transport_failure_phase(exc)
+        observations = getattr(self, 'connection_observations', None)
+        if observations is not None:
+            observations.note(turn.name, 'failure_' + phase)
+        # Retain only the current endpoint, never its original archived URL.
+        # The exception is consumed synchronously after pause classification.
+        exc._route_endpoint = endpoint_key(controls.diagnostic_url or url) if controls is not None else None
         proven_unsent = bool(controls and controls.request_calls == 1
                             and not controls.headers_received and _proven_setup_failure(exc))
         exc.proven_no_request_sent = proven_unsent
@@ -2108,6 +2417,24 @@ class ResilientTransport:
                                 interruption=interruption)
         except Exception:
             pass
+
+    def _route_failure(self, turn, error):
+        """Run only after pause classification; never turn correlation into proof."""
+        permit = turn.route_permit
+        if permit is None or not self._backend_turn_current(turn):
+            return False
+        direct = not getattr(self, 'trust_environment', True)
+        destination = getattr(error, '_route_endpoint', None)
+        if is_transport_connection_refused(error):
+            permit.route.refused(permit, direct_endpoint=destination if direct else None)
+            return True
+        ambiguous_curl = any(isinstance(item, CurlTransportError) and item.curl_code == 7
+                             for item in exception_chain(error))
+        if (direct and destination is not None and ambiguous_curl
+                and not getattr(error, 'response_started', False)
+                and permit.route.correlated_direct_refusal(destination)):
+            return True
+        return False
 
     def _note_status(self, url, response):
         run = getattr(self, 'error_run', None)
@@ -2136,9 +2463,20 @@ class ResilientTransport:
         redirect_validator: Callable[[str, str], None] | None = None,
         permit_checker: Callable[[], bool] | None = None,
         response_callback: Callable[[int], None] | None = None,
+        response_headers_callback: Callable[[int, dict], None] | None = None,
     ) -> TransportResponse:
+        permit, token, owned = self._enter_route(url)
+        try:
+            return self._request(url, headers, max_bytes, stop_event, redirect_validator,
+                permit_checker, response_callback, response_headers_callback)
+        finally:
+            self._leave_route(permit, token, owned)
+
+    def _request(self, url, headers, max_bytes, stop_event, redirect_validator=None,
+                 permit_checker=None, response_callback=None, response_headers_callback=None):
         failures: list[tuple[str, BaseException]] = []
-        for turn, context in self._backend_turns(stop_event, permit_checker, response_callback=response_callback):
+        for turn, context in self._backend_turns(stop_event, permit_checker,
+                response_callback=response_callback, response_headers_callback=response_headers_callback):
             name = turn.name
             backend = self.backends[name]
             start_count = len(failures)
@@ -2170,7 +2508,7 @@ class ResilientTransport:
                 self._interrupted_failure(turn, exc)
                 self._backend_result(turn, None)
                 raise
-            except (PermitRevoked, Stopped):
+            except (PermitRevoked, Stopped, ReplayDispatchDeferred, ReplayTurnInterrupted):
                 self._backend_result(turn, None)
                 raise
             except OSError as exc:
@@ -2198,13 +2536,14 @@ class ResilientTransport:
             self._interrupted_failure(turn, last_error)
             # A read/first-byte timeout does not establish a broken backend.
             pool_timeout = is_transport_pool_timeout(last_error)
-            self._backend_result(turn, None if had_headers or pool_timeout or (is_transport_read_timeout(last_error)
+            route_setup_failure = self._route_failure(turn, last_error)
+            self._backend_result(turn, None if route_setup_failure or had_headers or pool_timeout or (is_transport_read_timeout(last_error)
                 and not getattr(last_error, "response_started", False)) else not is_transport_connection_failure(last_error))
             if is_transport_connection_refused(last_error) and self.callback:
                 self.callback(f"Network backend {name} was refused during connection setup; request requeued for recovery…")
             if (pool_timeout or getattr(last_error, "response_started", False)
                     or isinstance(last_error, IncompleteRepresentationError)
-                    or is_transport_connection_refused(last_error)):
+                    or is_transport_connection_refused(last_error) or route_setup_failure):
                 break
             if is_transport_read_timeout(last_error) or (
                 'deadline' in options and is_transport_timeout(last_error)
@@ -2237,11 +2576,25 @@ class ResilientTransport:
         redirect_validator: Callable[[str, str], None] | None = None,
         permit_checker: Callable[[], bool] | None = None,
         response_callback: Callable[[int], None] | None = None,
+        response_headers_callback: Callable[[int, dict], None] | None = None,
     ) -> TransportFileResponse:
+        permit, token, owned = self._enter_route(url)
+        try:
+            return self._download(url, headers, destination, max_bytes, stop_event,
+                retain_partial=retain_partial, expected_digest=expected_digest,
+                redirect_validator=redirect_validator, permit_checker=permit_checker,
+                response_callback=response_callback, response_headers_callback=response_headers_callback)
+        finally:
+            self._leave_route(permit, token, owned)
+
+    def _download(self, url, headers, destination, max_bytes, stop_event, *,
+                  retain_partial=False, expected_digest='', redirect_validator=None,
+                  permit_checker=None, response_callback=None, response_headers_callback=None):
         failures: list[tuple[str, BaseException]] = []
         pinned = (["httpx"] if retain_partial and destination.exists()
                   and _partial_metadata_path(destination).is_file() and "httpx" in self.backends else None)
-        for turn, context in self._backend_turns(stop_event, permit_checker, pinned=pinned, response_callback=response_callback):
+        for turn, context in self._backend_turns(stop_event, permit_checker, pinned=pinned,
+                response_callback=response_callback, response_headers_callback=response_headers_callback):
             name = turn.name
             backend = self.backends[name]
             start_count = len(failures)
@@ -2281,7 +2634,7 @@ class ResilientTransport:
                 self._interrupted_failure(turn, exc)
                 self._backend_result(turn, None)
                 raise
-            except (PermitRevoked, Stopped):
+            except (PermitRevoked, Stopped, ReplayDispatchDeferred, ReplayTurnInterrupted):
                 self._backend_result(turn, None)
                 raise
             except OSError as exc:
@@ -2321,14 +2674,15 @@ class ResilientTransport:
                 except ReplayTurnExpired as exc:
                     self._backend_result(turn, None)
                     raise exc from last_error
-            self._backend_result(turn, None if had_headers or partial_ready or pool_timeout or (is_transport_read_timeout(last_error)
+            route_setup_failure = self._route_failure(turn, last_error)
+            self._backend_result(turn, None if route_setup_failure or had_headers or partial_ready or pool_timeout or (is_transport_read_timeout(last_error)
                                      and not getattr(last_error, "response_started", False))
                                  else not is_transport_connection_failure(last_error))
             if is_transport_connection_refused(last_error) and self.callback:
                 self.callback(f"Network backend {name} was refused during connection setup; capture requeued for recovery…")
             if (partial_ready or pool_timeout or getattr(last_error, "response_started", False)
                     or isinstance(last_error, IncompleteRepresentationError)
-                    or is_transport_connection_refused(last_error)):
+                    or is_transport_connection_refused(last_error) or route_setup_failure):
                 break
             if is_transport_read_timeout(last_error):
                 if self.callback:

@@ -187,9 +187,11 @@ class ExtendedRepresentationFollowthrough(unittest.TestCase):
     def test_redirect_gate_revocation_prevents_second_hop(self):
         from archive_scout.network.transports import PermitRevoked
         requests=[]
+        revoked=threading.Event()
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
                 requests.append(self.path)
+                if self.path=='/a':revoked.set()
                 self.send_response(302 if self.path=='/a' else 200)
                 if self.path=='/a':self.send_header('Location','/b')
                 self.send_header('Content-Length','0');self.end_headers()
@@ -199,13 +201,9 @@ class ExtendedRepresentationFollowthrough(unittest.TestCase):
         try:
             client=ResilientTransport(mode='httpx',pool_size=2,connect_timeout=2,read_timeout=2,trust_env=False)
             try:
-                gate_calls=[0]
-                def permit():
-                    gate_calls[0]+=1
-                    return gate_calls[0]==1
                 with self.assertRaises(PermitRevoked):
                     client.request(f'http://127.0.0.1:{server.server_port}/a',{},1024,
-                                   threading.Event(),permit_checker=permit)
+                                   threading.Event(),permit_checker=lambda: not revoked.is_set())
                 self.assertEqual(requests,['/a'])
             finally:client.close()
         finally:server.shutdown();server.server_close();runner.join(timeout=2)

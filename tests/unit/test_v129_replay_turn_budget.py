@@ -298,25 +298,28 @@ class ReplayTurnBudgetTests(unittest.TestCase):
             db.close()
 
     def test_a_gate_closure_between_admission_and_worker_refunds_unstarted_attempts(self):
+        from archive_scout.downloads.session import AcquisitionExecutor
         cfg = self.seed(["/one", "/two"], workers=2)
         gate = shared_host_gate(cfg.rate_limit_base_pause, cfg.rate_limit_max_pause)
-        dispatch_slots = gate.dispatch_slots
+        submit = AcquisitionExecutor.submit
         stop = threading.Event()
         timer = threading.Timer(.45, stop.set)
         db = open_database(self.root)
         admissions = 0
 
-        def admit(slots):
+        def admit(pool, function, *args, **kwargs):
             nonlocal admissions
             admissions += 1
             if admissions == 1:
+                # All rows are claimed before executor submission. Close here
+                # rather than at an arbitrary preview-call count: the atomic
+                # endpoint reservation now rechecks the host before SQL.
                 gate.pause_for_rate_limit(30, "injected race")
                 timer.start()
-                return slots
-            return dispatch_slots(slots)
+            return submit(pool, function, *args, **kwargs)
 
         try:
-            with self.redirect_fixture(), patch.object(gate, "dispatch_slots", side_effect=admit), \
+            with self.redirect_fixture(), patch.object(AcquisitionExecutor, "submit", admit), \
                     self.assertRaises(Stopped):
                 download_archive(cfg, db, 0, stop, None, acquire_only=True)
             self.assertEqual([tuple(row) for row in db.execute("SELECT state,download_attempts FROM captures ORDER BY id")],

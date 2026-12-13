@@ -117,6 +117,10 @@ class SharedHostGate:
         self._saved = None
         self._lease = 0
         self._ramp = None
+        self._unpersisted_until = 0.0
+        self._unpersisted_reason = ""
+        self._persistence_failures = 0
+        self._persistence_error_type = ""
         self._refresh()
 
     def _refresh(self):
@@ -145,6 +149,14 @@ class SharedHostGate:
             self.blocked_until = 0
         if recovered and time.time() - recovered < 60:
             self._ramp = 1
+        if self._unpersisted_until:
+            # A stale/cleared journal cannot erase a real control whose write
+            # failed. Only this process knows that observation. Preserve its
+            # monotonic deadline and require a current recovery probe after it.
+            if self._unpersisted_until >= self.blocked_until:
+                self.blocked_until = self._unpersisted_until
+                self.reason = self._unpersisted_reason
+            self.probe_required = True
 
     def connection_success(self) -> None:
         with self.condition:
@@ -203,6 +215,9 @@ class SharedHostGate:
                     "recovery_probe": self.probe_inflight,
                     "probe_required": self.probe_required,
                     "remaining_pause": max(0.0, self.blocked_until-time.monotonic()),
+                    "cooldown_persistence_failures": self._persistence_failures,
+                    "cooldown_persistence_unconfirmed": bool(self._unpersisted_until),
+                    "cooldown_persistence_error_type": self._persistence_error_type or None,
                     "reason": self.reason}
 
     def dispatch_slots(self, slots: int) -> int:
@@ -283,9 +298,14 @@ class SharedHostGate:
             self.probe_inflight = False
             if self._lease:
                 self.store.finish(self._lease, recovered, time.time())
+                if recovered:
+                    self._unpersisted_until = 0.0
+                    self._unpersisted_reason = ""
                 self._refresh()
                 return
             if recovered:
+                self._unpersisted_until = 0.0
+                self._unpersisted_reason = ""
                 self.probe_required = False
                 self.blocked_until = 0.0
                 self.incidents = 0
@@ -314,8 +334,30 @@ class SharedHostGate:
         with self.condition:
             if self.store is not None and reason in {
                     "HTTP 429", "HTTP 503", "HTTP 503 across replay requests"}:
-                self.store.pause(time.time(), retry_after, reason, self.base_pause, self.max_pause)
-                self._refresh()
+                try:
+                    self.store.pause(time.time(), retry_after, reason, self.base_pause, self.max_pause)
+                    self._refresh()
+                except Exception as exc:
+                    # The condition lock prevents another local admission
+                    # during persistence. Before releasing it on failure,
+                    # install the observed service deadline in memory. Keep
+                    # the original error visible; this is not durable proof
+                    # and cannot coordinate a different process or restart.
+                    pause = (max(1.0, float(retry_after)) if retry_after is not None
+                             and retry_after > 0 else self.base_pause)
+                    self._unpersisted_until = max(self._unpersisted_until,
+                                                  self.blocked_until, now + pause)
+                    self._unpersisted_reason = reason
+                    self.blocked_until = self._unpersisted_until
+                    self.reason = reason
+                    self.probe_required = True
+                    self.probe_inflight = False
+                    self._lease = 0
+                    self.generation += 1
+                    self._persistence_failures += 1
+                    self._persistence_error_type = type(exc).__name__
+                    self.condition.notify_all()
+                    raise
                 self.condition.notify_all()
                 return max(0.0, self.blocked_until - now)
             new_incident = now - self.last_signal > self.coalesce_seconds
@@ -374,6 +416,8 @@ def shared_host_gate(
 def reset_shared_traffic_state_for_tests() -> None:
     """Test-only reset for process-wide coordinator state."""
     global _store_path
+    from ..network.replay_recovery import reset_replay_routes_for_tests
+    reset_replay_routes_for_tests()
     with _shared_rate_lock:
         # Never erase the user's durable restriction when resetting fixtures.
         _store_path = ":memory:"

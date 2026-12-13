@@ -298,20 +298,22 @@ class IndexRecoveryTests(unittest.TestCase):
         events = []
         def fetch(_client, endpoints, params, **kwargs):
             calls.append(dict(params))
-            time.sleep(0.005)
             failure = TransientRequestError("body timeout", read_timed_out=True)
             failure.response_started = True
             raise failure
         with patch.object(HttpClient, "get_cdx_any", fetch), \
              patch("archive_scout.cdx.indexer.transient_backoff", return_value=0), \
-             patch("archive_scout.cdx.indexer._server_stall_revisit_delay", return_value=0):
+             patch("archive_scout.cdx.indexer._server_stall_revisit_delay", return_value=0), \
+             patch("archive_scout.cdx.scheduler._request_clock",
+                   side_effect=(value for n in range(self.cfg.max_attempts * 4)
+                                for value in (float(n), n + 0.125))):
             self.assertTrue(index_archive(self.cfg, self.db, threading.Event(), events.append))
         self.assertEqual(len(calls), self.cfg.max_attempts * 4)
         self.assertEqual(self.db.execute("SELECT SUM(complete) FROM index_coverage").fetchone()[0], 0)
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM captures").fetchone()[0], 0)
         final = next(event.detail for event in events if event.stage == "index_deferred")
         self.assertEqual(final["server_stall_revisits"], 3)
-        self.assertGreaterEqual(final["request_wall_seconds"], 0.005 * len(calls))
+        self.assertEqual(final["request_wall_seconds"], 0.125 * len(calls))
         self.assertLess(final["owner_seconds"], final["request_wall_seconds"] + 0.1)
 
     def test_queue_counters_partition_queued_work_and_preserve_target_totals(self):

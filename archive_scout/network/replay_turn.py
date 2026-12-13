@@ -39,6 +39,7 @@ class ReplayTurn:
     physical_request_calls: int = 0
     response_headers_received: int = 0
     proven_unsent_failures: int = 0
+    route_permit: object | None = None
 
     def start(self) -> None:
         if self.pause_monitor is not None:

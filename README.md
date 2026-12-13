@@ -70,6 +70,12 @@ Replay avoids redundant library attempts after a definite connection refusal, re
 
 Frozen builds now embed a source manifest with the commit, runtime-source content hash, Python version and dependency versions. These are included in run diagnostics. See [v1.3.4 validation and patch instructions](docs/V134_RECOVERY_VALIDATION.md) for tests, measured limits and remaining deployment gates. Default workers and request spacing are unchanged.
 
+### v1.3.4 follow-up add-on
+
+Persistent replay now shares endpoint recovery credits across acquisition clients. Old completions cannot reopen a newer outage, and a definite refusal keeps the existing pooled backend available for later work. Mixed availability retains the configured worker ceiling; the follow-up does not enable automatic worker tuning.
+
+Stop drains completed results, preserves sent-attempt accounting, and restores known unsent claims. HTTP restrictions take effect at response headers. Connection diagnostics now separate observed pooled reuse, new connection operations, response headers, and committed saves; retry backlog samples state whether counts are exact or lower bounds. See [follow-up validation and application notes](docs/V134_FOLLOWUP_VALIDATION.md). This add-on remains v1.3.4, schema 13.
+
 ## v1.3.0 large-project reliability
 
 Dashboard refresh reads compact transaction-maintained summaries instead of repeatedly counting the complete inventory. Pending local scans use a keyset index rather than sorting project history on every batch. Unexpected scanner-supervisor failures stop further acquisition with completed files retained.

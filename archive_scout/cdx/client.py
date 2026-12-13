@@ -124,9 +124,11 @@ def _permanent_http_rejection(status, url, headers, preview=b""):
 class RateLimitDeferred(TransientRequestError):
     """Raised only after an optional server-directed wait budget is exhausted."""
 
-    def __init__(self, message: str, *, status: int = 429, waited: float = 0.0) -> None:
+    def __init__(self, message: str, *, status: int = 429, waited: float = 0.0,
+                 not_before_epoch: float | None = None) -> None:
         super().__init__(message, status=status, splittable=False)
         self.waited = float(waited)
+        self.not_before_epoch = not_before_epoch
 
 
 CDXRow: TypeAlias = tuple[str, str, str, str, str, str]
@@ -265,6 +267,7 @@ class HttpClient:
             self.transport.physical_pacer = limiter
             if transport is None:
                 self.transport.BACKEND_RECOVERY_SECONDS = self.connection_retry_seconds
+                self.transport.CONNECTION_FAILURE_THRESHOLD = self.connection_failure_threshold
 
     def close(self) -> None:
         self.transport.close()
@@ -307,6 +310,40 @@ class HttpClient:
         self.host_gate.finish_request(permit, recovered=True)
         if self.coordinated_connection_recovery:
             self.host_gate.connection_success()
+
+    def _received_control_headers(self, permit, status, fields, observed, *, url, download=False):
+        """Apply a real service restriction at headers, before reading its body.
+
+        The per-call receipt prevents applying the same restriction again on
+        return.  It survives truncated bodies and pause classification; neither
+        can erase a server control that has already closed the shared gate.
+        """
+        retry_header = fields.get('retry-after') or fields.get('Retry-After')
+        wait_seconds = 0.0
+        if status == 429 or (status == 503 and (retry_header or (download and replay_turn.get() is None))):
+            wait_seconds = self.host_gate.pause_for_rate_limit(parse_retry_after(retry_header), f'HTTP {status}')
+        elif status == 503 and download and isinstance(self.host_gate, SharedHostGate):
+            wait_seconds = self.host_gate.replay_service_unavailable(permit, url)
+        else:
+            return
+        observed.update(status=int(status), wait_seconds=wait_seconds,
+                        deadline=time.monotonic()+max(0.0, float(wait_seconds)))
+
+    def _remaining_control_pause(self, observed):
+        remaining = getattr(self.host_gate, 'remaining', None)
+        if callable(remaining):
+            return remaining()
+        # Legacy injected gates expose the pause duration, but no live shared
+        # deadline. Age the original receipt rather than restart that duration
+        # when a delayed response body returns.
+        return max(0.0, observed['deadline']-time.monotonic())
+
+    def _restriction_deadline(self):
+        # Older injected gates implement only admission/pause/finish. Keep that
+        # supported contract; only a gate exposing its remaining restriction can
+        # provide an authoritative absolute deadline for the persistent owner.
+        remaining = getattr(self.host_gate, 'remaining', None)
+        return time.time() + max(0.0, float(remaining())) if callable(remaining) else None
 
     def _finish_failed_transport_turn(self, exc, url, permit, *, splittable):
         """Persistent owners retry failed turns; do not multiply physical trials."""
@@ -358,6 +395,7 @@ class HttpClient:
                       if isinstance(self.host_gate, SharedHostGate)
                       else self.host_gate.acquire_request(self.stop_event))
             turn_started = time.monotonic()
+            header_control = {}
             try:
                 with (nullcontext() if isinstance(self.transport, ResilientTransport)
                       else self.limiter.slot(self.stop_event)):
@@ -368,6 +406,8 @@ class HttpClient:
                     if isinstance(self.transport, ResilientTransport):
                         options["permit_checker"] = lambda: self.host_gate.permit_is_current(permit)
                         options["response_callback"] = lambda status: self._received_headers(permit, status)
+                        options["response_headers_callback"] = lambda status, fields: self._received_control_headers(
+                            permit, status, fields, header_control, url=url)
                     response = self.transport.request(url, headers, max_bytes, self.stop_event, **options)
                 status = int(response.status)
 
@@ -375,7 +415,8 @@ class HttpClient:
                 if status == 429 or (status == 503 and retry_after_header):
                     retry_after = parse_retry_after(retry_after_header)
                     rate_attempt += 1
-                    wait_seconds = self.host_gate.pause_for_rate_limit(retry_after, f"HTTP {status}")
+                    wait_seconds = (self._remaining_control_pause(header_control) if header_control.get('status') == status else
+                                    self.host_gate.pause_for_rate_limit(retry_after, f"HTTP {status}"))
                     total_rate_wait += wait_seconds
                     if self.retry_callback:
                         self.retry_callback(
@@ -391,6 +432,7 @@ class HttpClient:
                             f"Wayback continued returning HTTP {status} after {rate_attempt} coordinated pauses. Progress was saved for resume.",
                             status=status,
                             waited=total_rate_wait,
+                            not_before_epoch=self._restriction_deadline(),
                         )
                     continue
 
@@ -533,7 +575,7 @@ class HttpClient:
             if turn is not None and isinstance(self.host_gate, SharedHostGate):
                 permit = self.host_gate.acquire_request(self.stop_event, wait=False)
                 if permit is None:
-                    if turn.deadline is not None:
+                    if turn.physical_request_calls > 0:
                         raise ReplayTurnInterrupted("text replay interrupted by shared admission; retry scheduled")
                     raise ReplayDispatchDeferred("Wayback gate is waiting for recovery")
             else:
@@ -541,6 +583,7 @@ class HttpClient:
                           if isinstance(self.host_gate, SharedHostGate)
                           else self.host_gate.acquire_request(self.stop_event))
             turn_started = time.monotonic()
+            header_control = {}
             try:
                 with (nullcontext() if isinstance(self.transport, ResilientTransport)
                       else self.limiter.slot(self.stop_event)):
@@ -552,6 +595,8 @@ class HttpClient:
                             url, headers, destination, max_bytes, self.stop_event,
                             retain_partial=retain_partial, expected_digest=expected_digest,
                             response_callback=lambda status: self._received_headers(permit, status),
+                            response_headers_callback=lambda status, fields: self._received_control_headers(
+                                permit, status, fields, header_control, url=url, download=True),
                             **({"redirect_validator": redirect_validator, "permit_checker":
                                 lambda: self.host_gate.permit_is_current(permit)}
                                if redirect_validator else {"permit_checker":
@@ -568,7 +613,9 @@ class HttpClient:
                 if turn is not None and isinstance(self.host_gate, SharedHostGate) and not isinstance(self.transport, ResilientTransport):
                     self.host_gate.note_service_response(permit, status)
                 wait_seconds = 0.0
-                if status == 429 or (status == 503 and (retry_after is not None or turn is None)):
+                if header_control.get('status') == status:
+                    wait_seconds = self._remaining_control_pause(header_control) if header_control['wait_seconds'] > 0 else 0.0
+                elif status == 429 or (status == 503 and (retry_after is not None or turn is None)):
                     wait_seconds = self.host_gate.pause_for_rate_limit(retry_after, f"HTTP {status}")
                 elif status == 503 and isinstance(self.host_gate, SharedHostGate):
                     wait_seconds = self.host_gate.replay_service_unavailable(permit, url)
@@ -589,6 +636,7 @@ class HttpClient:
                         raise RateLimitDeferred(
                             f"Wayback continued returning HTTP {status} after {rate_attempt} coordinated pauses. Progress was saved for resume.",
                             status=status, waited=total_rate_wait,
+                            not_before_epoch=self._restriction_deadline(),
                         )
                     continue
 
@@ -631,8 +679,10 @@ class HttpClient:
                 raise
             except PermitRevoked:
                 self.host_gate.finish_request(permit, recovered=False)
-                if turn is not None and turn.deadline is not None:
-                    raise ReplayTurnInterrupted("text replay interrupted by shared admission; retry scheduled") from None
+                if turn is not None:
+                    if turn.physical_request_calls > 0:
+                        raise ReplayTurnInterrupted("text replay interrupted by shared admission; retry scheduled") from None
+                    raise ReplayDispatchDeferred("Wayback gate changed before the physical request") from None
                 continue
             except ReplayTurnExpired as exc:
                 self._discard_untracked_partial(destination)

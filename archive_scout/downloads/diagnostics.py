@@ -32,6 +32,7 @@ def build_fingerprint():
                  'downloads/validation.py', 'downloads/outcomes.py', 'downloads/redirects.py',
                  'downloads/rate_limit.py', 'downloads/cooldown.py', 'scanning/rescanner.py',
                  'network/transports.py', 'network/replay_turn.py',
+                 'network/observations.py', 'network/replay_recovery.py',
                  'cdx/client.py', 'database/dashboard.py', 'database/schema.py', 'ui/dashboard.py',
                  'cdx/indexer.py', 'cdx/status.py', 'cdx/media_discovery.py', 'cdx/media_formats.py',
                  'media/indexer.py', 'media/downloader.py', 'media/recovery.py', 'media/embedded_pages.py', 'scanning/pending.py', 'scanning/capacity.py', 'domains.py', 'scanning/scoring.py', 'operations.py', 'retry_budget.py',
@@ -110,6 +111,8 @@ class AcquisitionDiagnostics:
                     'acquisition_started_at': utc_now()}
         self.lock = threading.Lock()
         self.responses = Counter()
+        self.backend_responses = {}
+        self.saved_backends = Counter()
         self.timings = Counter()
         self.timing_counts = Counter()
         self.rejected_responses = Counter()
@@ -171,7 +174,7 @@ class AcquisitionDiagnostics:
             self.error_run.record('timeline', 'text_attempt_admitted',
                 {'capture_id': int(row['id']), 'turn_id': row['turn_id']})
 
-    def capture_outcome(self, row, outcome, exception=None):
+    def capture_outcome(self, row, outcome, exception=None, *, backend=None):
         if self.error_run is None:
             return
         host = endpoint_details(row['original_url']).get('host') or '[unknown host]'
@@ -187,14 +190,18 @@ class AcquisitionDiagnostics:
                 pass
         elif 'turn_id' in row.keys():
             self.error_run.record('timeline', self.kind + '_capture_outcome',
-                {'capture_id': int(row['id']), 'turn_id': row['turn_id'], 'outcome': outcome})
+                {'capture_id': int(row['id']), 'turn_id': row['turn_id'], 'outcome': outcome,
+                 **({'backend': backend if backend in {'httpx', 'urllib3', 'curl'} else 'other'}
+                    if backend else {})})
 
-    def saved(self, row=None, replay_retry_variant=None):
+    def saved(self, row=None, replay_retry_variant=None, *, backend=None):
         with self.lock:
             self.last_successful_save = time.monotonic()
             self.recent_saves.append(self.last_successful_save)
+            if backend:
+                self.saved_backends[backend if backend in {'httpx', 'urllib3', 'curl'} else 'other'] += 1
             if row is not None and self.error_run is not None:
-                self.capture_outcome(row, 'saved')
+                self.capture_outcome(row, 'saved', backend=backend)
                 if self.kind == 'text':
                     self.saved_replay_modes[replay_retry_variant or 'standard'] += 1
 
@@ -246,6 +253,9 @@ class AcquisitionDiagnostics:
             return
         with self.lock:
             self.responses[str(detail['status'])] += 1
+            backend = detail.get('backend', '')
+            backend = backend if backend in {'httpx', 'urllib3', 'curl'} else 'other'
+            self.backend_responses.setdefault(backend, Counter())[str(detail['status'])] += 1
             self.recent_responses.append((time.monotonic(), dict(detail)))
             if detail.get('validation_rejected'):
                 self.rejected_responses[str(detail['status'])] += 1
@@ -333,6 +343,9 @@ class AcquisitionDiagnostics:
             return {**self.run, **extra, **self.pause_monitor.snapshot(),
                     'interruption_categories': dict(self.interruptions),
                     'response_counts': dict(self.responses),
+                    'observed_responses_by_backend': {name: dict(values)
+                        for name, values in self.backend_responses.items()},
+                    'saved_captures_by_backend': dict(self.saved_backends),
                     'representation_recovery_count': self.representation_recovery_count,
                     'recent_representation_recoveries': list(self.representation_recoveries),
                     'transport_failure_phases': dict(self.transport_failures),
