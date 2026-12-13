@@ -21,3 +21,7 @@ htmlcov/
 .env
 .env.*
 !.env.example
+
+# Generated from the source tree immediately before freezing.
+archive_scout/build_manifest.json
+archive_scout/.build-manifest-*
