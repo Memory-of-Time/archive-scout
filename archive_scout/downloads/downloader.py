@@ -937,6 +937,9 @@ def download_archive(
     ))
     client.response_callback = diagnostics.response
     client.retry_callback = on_retry
+    # Alternate/non-streaming clients need not expose transport observability.
+    # Missing telemetry must not prevent committing already acquired evidence.
+    observed_host_gate = getattr(client, "host_gate", None)
     # The network pool should retain validated bytes, not burn connection slots
     # on HTML parsing and keyword matching. A separate local scanner commits
     # score-zero coverage and matches with its own WAL connection.
@@ -1132,7 +1135,7 @@ def download_archive(
                     **meter.metrics(),
                     'scope_total': cumulative_total, 'scope_retained': retained,
                     'scope_excluded': excluded, 'scope_unavailable': unavailable,
-                    'host_gate': client.host_gate.snapshot(),
+                    'host_gate': observed_host_gate.snapshot() if observed_host_gate is not None else {},
                     'dispatch_slots': transport.dispatch_slots(host_slots) if streamed else max_inflight,
                     'host_dispatch_slots': host_slots,
                     'configured_workers': config.workers,
@@ -1188,7 +1191,7 @@ def download_archive(
                 if not force and now-meter.last_emit < 5:
                     return
                 if state is None:
-                    gate = client.host_gate.snapshot()
+                    gate = observed_host_gate.snapshot() if observed_host_gate is not None else {}
                     if gate.get('remaining_pause', 0) > 0:
                         state = f"Cooling down ({gate['remaining_pause']:.0f}s)"
                         # Do not treat a countdown tick as a state transition.

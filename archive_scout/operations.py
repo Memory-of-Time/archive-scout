@@ -1241,7 +1241,8 @@ def _run_project(config, mode, stop_event, callback, resumed_request, error_run)
                             f"{counts.get('confirmed_unavailable',0):,} newly unavailable | "
                             f"{skips:,} newly skipped/routed | "
                             f"Avg {d.get('operation_processed_rate',0):.1f} processed/s",
-                            detail={**d,'operation_status':outcome[0],'retain_notice':True}))
+                            detail={**{key: value for key, value in d.items() if key != 'attempt_outcomes'},
+                                    'operation_status':outcome[0],'retain_notice':True}))
             except Exception:
                 # Presentation/diagnostics must not change committed operation status.
                 pass

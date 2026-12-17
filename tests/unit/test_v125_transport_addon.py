@@ -237,9 +237,19 @@ class BrokenWireAndOwners(unittest.TestCase):
                 self.assertEqual(db.execute('SELECT COUNT(*) FROM errors WHERE resolved=0').fetchone()[0],0)
                 self.assertEqual(db.execute('SELECT COUNT(*) FROM text_retry_schedule').fetchone()[0],0)
                 progress=[e for e in events if 'attempt_outcomes' in e.detail]
-                self.assertEqual([e.current for e in progress],[0,1])
-                self.assertEqual([e.detail['new_saves'] for e in progress],[0,1])
-                self.assertTrue(all(e.total==1 for e in progress))
+                # Periodic and batch-boundary events may repeat a committed
+                # count; retry attempts still must not create false progress.
+                observed=[(e.current,e.detail['new_saves']) for e in progress]
+                self.assertTrue(observed)
+                self.assertEqual(observed,sorted(observed))
+                self.assertEqual(list(dict.fromkeys(observed)),[(0,0),(1,1)])
+                self.assertTrue(all(e.stage=='download' and e.total==1 for e in progress))
+                self.assertEqual(progress[-1].detail['operation_processed'],1)
+                self.assertEqual(progress[-1].detail['validated_saves_this_operation'],1)
+                final=[e for e in events if e.stage=='text_acquisition_end']
+                self.assertEqual(len(final),1)
+                self.assertNotIn('attempt_outcomes',final[0].detail)
+                self.assertEqual(final[0].detail['operation_processed'],1)
                 self.assertTrue(any(e.stage=='download_prepare' for e in events))
                 self.assertGreaterEqual(progress[-1].detail['invocation_save_rate'],progress[-1].detail['operation_save_rate'])
             finally:db.close()

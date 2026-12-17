@@ -143,8 +143,12 @@ class DecodeTests(unittest.TestCase):
             bodies=[PAGE.encode()+b'\xff', PAGE.encode()+b'\xfe']
             config,db,job=self.prepare_project(Path(tmp),bodies)
             try:
-                with patch.object(pending, 'decode_bytes', side_effect=lambda data,*args: data.decode('latin-1')):
+                with patch.object(pending, 'decode_bytes', side_effect=lambda data,*args,**kwargs: data.decode('latin-1')):
                     pending.scan_pending_saved(db,config,[job],threading.Event(),workers=1)
+                # Simulate the old decoder successfully scanning both bodies
+                # with zero matches, not a mock-signature processing failure.
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM captures WHERE state='downloaded'").fetchone()[0],2)
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM document_matches').fetchone()[0],2)
                 self.assertEqual(db.execute('SELECT SUM(score) FROM document_matches').fetchone()[0],0)
                 stop=threading.Event()
                 with patch('archive_scout.scanning.repair.REPAIR_BATCH',1):

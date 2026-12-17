@@ -186,7 +186,9 @@ class DiagnosticTests(unittest.TestCase):
             callback=Mock();diag=AcquisitionDiagnostics(Path(temp),callback)
             diag.batch_metrics=Mock(side_effect=RuntimeError('diagnostic sample unavailable'))
             diag.summary(1,force=True)
-            self.assertEqual(callback.call_count,1)
+            # A text health snapshot is persisted without printing periodic
+            # acquisition summaries; a failed optional sampler stays isolated.
+            callback.assert_not_called()
             payload=json.loads((Path(temp)/'diagnostics/text-acquisition/latest.json').read_text())
             self.assertNotIn('acquisition',payload)
             self.assertEqual(payload['new_saves'],1)

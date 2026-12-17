@@ -2,6 +2,7 @@
 import base64
 import gzip
 import hashlib
+import json
 import shutil
 import tempfile
 import threading
@@ -157,7 +158,13 @@ class EvidenceTests(unittest.TestCase):
         diag.response(dict(status=200, backend_elapsed_seconds=.25))
         diag.response(dict(status=200, validation_rejected=True))
         diag.summary(0, force=True)
-        self.assertIn("1/2 responses timed", events[-1].message)
+        # The health sample is persisted rather than printed to activity.
+        self.assertEqual(events, [])
+        payload = json.loads((diag.summary_path / 'latest.json').read_text(encoding='utf-8'))
+        self.assertEqual(sum(payload['response_counts'].values()), 2)
+        self.assertEqual(payload['timing_sample_counts']['backend_elapsed_seconds'], 1)
+        self.assertEqual(sum(payload['validation_rejected_response_counts'].values()), 1)
+        self.assertEqual(payload['avg_backend_elapsed_seconds'], .25)
 
     def test_url_time_lookup_still_indexed_and_existing_index_preserved(self):
         db = open_database(self.root)
