@@ -135,6 +135,7 @@ class ErrorRun:
     QUEUE_LIMIT = 512
     EXAMPLE_LIMIT = 64
     FILE_LIMITS = {'failures': 4 * 1024 * 1024, 'timeline': 1024 * 1024}
+    DIAGNOSTIC_LIMITS = {name: 1024 * 1024 for name in ('performance', 'network', 'acquisition', 'scanning', 'resources', 'database', 'anomalies')}
     FILE_GENERATIONS = 3
     RECORD_LIMIT = 8192
     FLUSH_SECONDS = 1.0
@@ -147,6 +148,17 @@ class ErrorRun:
         self.mode = mode
         self.requested_mode = requested_mode
         self.directory = None
+        self.diagnostic_directory = None
+        self.latest_text = {}
+        self.latest_scan = {}
+        self.scan_counts = Counter()
+        self.scan_encodings = Counter()
+        self.scan_sample = (time.monotonic(), 0)
+        self.scan_last_update = -float('inf')
+        self.active_anomalies = set()
+        self.checkpoints = set()
+        self.progress_baseline = None
+        self.resource_previous = (time.monotonic(), time.process_time())
         self.watchdog = None
         self.status = 'running'
         self.operation_id = None
@@ -191,6 +203,19 @@ class ErrorRun:
         except (OSError, ValueError):
             self.directory = None
             return self
+        # Keep the existing error journal intact. Health histories share its
+        # bounded writer and run identity, but live outside Errors.
+        try:
+            parent = self.root / 'diagnostics'
+            runs = parent / 'runs'
+            if not parent.is_symlink() and not runs.is_symlink():
+                health = runs / name
+                health.mkdir(parents=True)
+                atomic_write_text(health / 'environment.json', json.dumps({**self.run_info, **self._settings()}, sort_keys=True))
+                self.diagnostic_directory = health
+                atomic_write_text(parent / 'latest.json', json.dumps({**self.run_info, 'directory': 'runs/' + name}))
+        except (OSError, ValueError):
+            self.diagnostic_directory = None
         active_error_run.set(self)
         self.watchdog = OwnerWatchdog(directory, build_id=self.build, diagnostic_run_id=name)
         self.watchdog.start()
@@ -371,6 +396,16 @@ class ErrorRun:
         stage = str(event.stage)[:80]
         if owner:
             self.heartbeat(stage)
+        if self.diagnostic_directory is not None:
+            detail = event.detail or {}
+            if stage == 'download' and 'operation_processed' in detail:
+                with self.lock:
+                    self.latest_text = {k: v for k, v in detail.items()
+                        if isinstance(v, (int, float, bool)) or k in ('processed_outcomes','acquisition_state','eta_seconds','archival_yield')}
+            elif stage == 'scan' and 'scan_attempts' in detail:
+                self.record('scanning', 'scan_progress', dict(detail))
+            elif stage in ('network','rate_limit','network_paused','acquisition_stall','site_issue','database_wait'):
+                self.record('network', 'state_notice', {'stage': stage, 'message': self.safe_text(event.message)})
         now = time.monotonic()
         with self.lock:
             if now - self.last_events.get(stage, -60.0) < 5.0:
@@ -420,8 +455,12 @@ class ErrorRun:
                     'turn_id', 'process_pause', 'proven_no_request_sent'}}
                 line = json.dumps({**minimal, 'detail_too_large': True}, ensure_ascii=True).encode('ascii') + b'\n'
             chunks.append(line)
-        path = self.directory / (stream + '.jsonl')
-        limit = self.FILE_LIMITS[stream]
+        health = stream in self.DIAGNOSTIC_LIMITS
+        directory = self.diagnostic_directory if health else self.directory
+        if directory is None:
+            return
+        path = directory / (stream + '.jsonl')
+        limit = self.DIAGNOSTIC_LIMITS[stream] if health else self.FILE_LIMITS[stream]
         size = path.stat().st_size if path.exists() else 0
         while chunks:
             if len(chunks[0]) > limit:
@@ -469,8 +508,189 @@ class ErrorRun:
                                 'memory': _process_memory(), 'project_disk_free_bytes': disk.free, 'database_bytes': db_sizes}}
         self._append('timeline', [{k: v for k, v in overview.items() if k != 'event_counts'} | {'event': 'runtime'}])
         self._write('overview.json', overview)
+        if self.diagnostic_directory is not None:
+            self._health_snapshot(overview)
         if examples:
             self._write('failure-examples.json', examples)
+
+    def scan_progress(self, delta):
+        from .events import ProgressEvent
+        if self.diagnostic_directory is None:
+            return None
+        now = time.monotonic()
+        with self.lock:
+            self.scan_counts.update({k:v for k,v in delta.items() if k not in
+                ('encodings','scan_inflight','scan_more_queued')})
+            self.scan_encodings.update(delta.get('encodings',{}))
+            previous, count = self.scan_sample
+            completed = self.scan_counts['scan_completed']
+            current = {**self.scan_counts,'encodings':dict(self.scan_encodings),
+                       'scan_inflight':delta['scan_inflight'],'scan_more_queued':delta['scan_more_queued'],
+                       'scan_rate':(completed-count)/max(.001,now-previous)}
+            self.latest_scan = current
+            if now-self.scan_last_update < 5:
+                return None
+            self.scan_last_update = now
+            self.scan_sample = (now,completed)
+        return ProgressEvent('scan', f"Local scanning | {completed:,} scanned this run | "
+            f"{current['scan_rate']:.1f} scans/s | {current.get('matching_documents',0):,} matching | "
+            f"{current['scan_unresolved_attempts']:,} unresolved attempts",detail=current)
+
+    def acquisition_sample(self, detail):
+        if self.diagnostic_directory is None:
+            return
+        metrics = detail.get('acquisition') or {}
+        network = {key: detail.get(key) for key in (
+            'response_counts','observed_responses_by_backend','saved_captures_by_backend',
+            'transport_failure_phases','failure_categories','avg_gate_wait_seconds',
+            'avg_backend_elapsed_seconds','recent_30s','timing_sample_counts',
+            'validation_rejected_response_counts','representation_recovery_count')}
+        # Transport state comes from internal snapshots, never raw request URLs/headers.
+        network.update({key: metrics.get(key) for key in ('transport','host_gate','dispatch_slots',
+            'shared_dispatch_wait_seconds','dispatch_deferrals_before_request','host_dispatch_slots')})
+        project_states=metrics.get('project_capture_states')
+        if project_states is not None:
+            self.project_states=dict(project_states)
+        self.record('network', 'transport_sample', network)
+        self.record('acquisition', 'acquisition_sample', {key: value for key,value in metrics.items()
+            if key not in ('transport','host_gate','owner_stages')})
+        # Observe, do not infer causation or alter admission/retries.
+        failures = detail.get('failure_categories') or {}
+        observations = {}
+        previous = getattr(self,'last_sample_failures',{})
+        burst = failures.get('connection',0)-previous.get('connection',0)
+        if burst >= 10:
+            observations['connection_failure_burst'] = {'events_since_sample':burst}
+        if (metrics.get('avg_owner_commit_seconds') or 0) > .25:
+            observations['slow_owner_commits'] = {'mean_seconds':metrics['avg_owner_commit_seconds']}
+        if (metrics.get('database_admission_busy') or {}).get('retries',0) > 0:
+            observations['database_admission_busy'] = metrics['database_admission_busy']
+        if (metrics.get('dispatch_slots') or 0) > 0 and not metrics.get('queued_running_tasks') and metrics.get('buffered_fresh_captures',0)>0:
+            observations['idle_workers_with_buffered_work'] = {'buffered':metrics['buffered_fresh_captures']}
+        previous_incidents=getattr(self,'last_recovery_incidents',0)
+        incidents=(metrics.get('transport') or {}).get('replay_recovery_incidents',0)
+        if incidents-previous_incidents >= 2:
+            observations['repeated_recoveries']={'incidents_since_sample':incidents-previous_incidents}
+        self.last_recovery_incidents=incidents
+        self.last_sample_failures=dict(failures)
+        old=getattr(self,'last_acquisition_anomalies',set())
+        for category,value in observations.items():
+            if category not in old:
+                self.record('anomalies',category,{'observations':value})
+        self.last_acquisition_anomalies=set(observations)
+        self.record('database', 'owner_sample', {key: metrics.get(key) for key in (
+            'avg_owner_commit_seconds','avg_payload_publication_seconds','database_admission_busy',
+            'completed_waiting_owner','owner_stages','progress_count_seconds','queue_preparation_seconds')})
+
+    def _health_snapshot(self, overview):
+        now = time.monotonic()
+        with self.lock:
+            text, scan = dict(self.latest_text), dict(self.latest_scan)
+        elapsed = overview['elapsed_seconds']
+        runtime = dict(overview['runtime'])
+        previous, cpu = self.resource_previous
+        runtime['process_cpu_cores_used'] = (runtime['cpu_seconds']-cpu)/max(.001,now-previous)
+        self.resource_previous = (now, runtime['cpu_seconds'])
+        if text:
+            text['end_to_end_processed_rate'] = text.get('operation_processed',0)/max(.001,elapsed)
+        sample = {'observed_at': overview['observed_at'], 'elapsed_seconds': elapsed,
+                  'operation_run_id': self.operation_id, 'stage': self.stage, **text}
+        self._append('performance', [sample])
+        project_states=getattr(self,'project_states',None)
+        if scan or project_states is not None:
+            self._append('scanning', [{'observed_at':overview['observed_at'],**scan,
+                'project_pending_scans':project_states.get('downloaded_unscanned',0) if project_states is not None else None}])
+        self._append('resources', [{'observed_at': overview['observed_at'], 'elapsed_seconds': elapsed, **runtime}])
+        checkpoints = []
+        for seconds, label in ((0,'startup'),(300,'5_minutes'),(1800,'30_minutes')):
+            if elapsed >= seconds and label not in self.checkpoints:
+                checkpoints.append(label)
+        hour = int(elapsed//3600)
+        if hour and f'hour_{hour}' not in self.checkpoints:
+            checkpoints.append(f'hour_{hour}')
+        # Keep only fixed milestone keys plus latest hour (no multi-day growth).
+        self.checkpoints = {x for x in self.checkpoints if not x.startswith('hour_')}
+        if hour:
+            self.checkpoints.add(f'hour_{hour}')
+        if text and not text.get('retry_batch'):
+            remaining = text.get('remaining_captures',0)
+            done = max(0,text.get('operation_processed',0))
+            fraction = done / max(1, done+remaining)
+            for pct in (25,50,75,95):
+                label = f'workload_{pct}_percent'
+                if fraction >= pct/100 and label not in self.checkpoints:
+                    checkpoints.append(label)
+        self.checkpoints.update(checkpoints)
+        if overview['final']:
+            checkpoints.append('operation_end')
+        if checkpoints:
+            self._append('performance', [{**sample,'checkpoints':checkpoints}])
+        anomalies = {}
+        if text and text.get('remaining_captures',0)>0 and self.stage in ('download','acquisition_health','acquisition_stall','network','rate_limit'):
+            rate = text.get('rolling_processed_rate_30s',0)
+            duration = text.get('seconds_since_progress',0)
+            if duration >= 120:
+                anomalies['no_terminal_progress'] = {'seconds':duration,'state':text.get('acquisition_state')}
+            if elapsed >= 300:
+                baseline = self.progress_baseline
+                if baseline and rate < baseline * .4:
+                    anomalies['throughput_below_baseline'] = {'rate':rate,'baseline':baseline}
+                if rate > 0:
+                    self.progress_baseline = rate if baseline is None else .9*baseline+.1*rate
+            if text.get('captures_satisfied',0) != sum(text.get(k,0) for k in
+                    ('captures_retained','captures_excluded_or_routed','captures_unavailable')):
+                anomalies['accounting_inconsistency'] = {'scope':text.get('capture_total')}
+        if project_states is not None:
+            pending=project_states.get('downloaded_unscanned',0)
+            previous=getattr(self,'previous_pending_scans',pending)
+            if pending-previous >= 100:
+                anomalies['scan_backlog_growth']={'previous':previous,'current':pending}
+            self.previous_pending_scans=pending
+        if self.dropped:
+            anomalies['journal_queue_drops'] = {'dropped':self.dropped}
+        new = [{'observed_at':overview['observed_at'],'type':key,'observations':value}
+               for key,value in anomalies.items() if key not in self.active_anomalies]
+        if new:
+            self._append('anomalies',new)
+        self.active_anomalies = set(anomalies)
+        result = {**overview, 'text_acquisition':text, 'local_scanning':scan,
+                  'active_anomalies':list(anomalies), 'latest_scope_only':True,
+                  'project_capture_states_last_sample':project_states,
+                  'diagnostic_directory':'runs/'+self.diagnostic_directory.name}
+        encoded = json.dumps(result,ensure_ascii=True,sort_keys=True)+'\n'
+        atomic_write_text(self.diagnostic_directory/'summary.json',encoded)
+        atomic_write_text(self.diagnostic_directory.parent.parent/'project_health.json',encoded)
+        atomic_write_text(self.diagnostic_directory.parent.parent/'latest.json',json.dumps({
+            **self.run_info,'directory':'runs/'+self.diagnostic_directory.name,
+            'status':self.status,'observed_at':overview['observed_at'],'text_acquisition':text,
+            'project_capture_states_last_sample':project_states},ensure_ascii=True,sort_keys=True)+'\n')
+
+    def _prune_health(self):
+        if self.diagnostic_directory is None:
+            return
+        # Only directories created by Scout with an authenticated-format marker
+        # are eligible. Preserve arbitrary user files, symlinks and older layouts.
+        try:
+            keep = max(1,min(32,int(os.environ.get('ARCHIVE_SCOUT_DIAGNOSTIC_RUNS','4'))))
+        except ValueError:
+            keep = 4
+        owned = []
+        for entry in self.diagnostic_directory.parent.iterdir():
+            marker = entry/'environment.json'
+            if entry.is_symlink() or not entry.is_dir() or not _RUN_NAME.fullmatch(entry.name):
+                continue
+            try:
+                if marker.is_symlink() or marker.stat().st_size > 65536:
+                    continue
+                data = json.loads(marker.read_bytes())
+                if data.get('format') == _RUN_FORMAT and data.get('diagnostic_run_id') == entry.name:
+                    owned.append(entry)
+            except (OSError,ValueError,AttributeError):
+                pass
+        others = sorted((entry for entry in owned if entry != self.diagnostic_directory),reverse=True)
+        for entry in others[keep-1:]:
+            if not entry.is_symlink() and entry.resolve().parent == self.diagnostic_directory.parent.resolve():
+                shutil.rmtree(entry,ignore_errors=True)
 
     def _prune(self):
         parent = self.directory.parent
@@ -494,6 +714,7 @@ class ErrorRun:
     def _run(self):
         try:
             self._prune()
+            self._prune_health()
         except OSError:
             self.write_errors += 1
         next_snapshot = time.monotonic()
@@ -502,7 +723,7 @@ class ErrorRun:
             with self.lock:
                 records = list(self.queue)
                 self.queue.clear()
-            for stream in self.FILE_LIMITS:
+            for stream in (*self.FILE_LIMITS, *self.DIAGNOSTIC_LIMITS):
                 selected = [value for key, value in records if key == stream]
                 if selected:
                     try:

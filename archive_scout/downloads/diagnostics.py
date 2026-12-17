@@ -36,7 +36,7 @@ def build_fingerprint():
                  'cdx/client.py', 'database/dashboard.py', 'database/schema.py', 'ui/dashboard.py',
                  'cdx/indexer.py', 'cdx/status.py', 'cdx/media_discovery.py', 'cdx/media_formats.py',
                  'media/indexer.py', 'media/downloader.py', 'media/recovery.py', 'media/embedded_pages.py', 'scanning/pending.py', 'scanning/capacity.py', 'domains.py', 'scanning/scoring.py', 'operations.py', 'retry_budget.py',
-                 'error_runs.py', 'content.py', 'scanning/repair.py', 'downloads/retry.py'):
+                 'error_runs.py', 'content.py', 'scanning/repair.py', 'downloads/retry.py', 'downloads/progress.py', 'projects/diagnostics.py'):
         path = root / name
         if path.is_file():
             try:
@@ -85,11 +85,30 @@ def _process_memory():
                     'peak_paged', 'paged', 'peak_nonpaged', 'nonpaged', 'pagefile', 'peak_pagefile')]
             value = Counters(); value.cb = ctypes.sizeof(value)
             if ctypes.windll.psapi.GetProcessMemoryInfo(ctypes.c_void_p(-1), ctypes.byref(value), value.cb):
-                return {'rss_bytes': value.working_set, 'peak_rss_bytes': value.peak_working_set}
+                result = {'rss_bytes': value.working_set, 'peak_rss_bytes': value.peak_working_set}
+                class IO(ctypes.Structure):
+                    _fields_ = [(name,ctypes.c_ulonglong) for name in ('read_ops','write_ops','other_ops','read_bytes','write_bytes','other_bytes')]
+                counters = IO()
+                if ctypes.windll.kernel32.GetProcessIoCounters(ctypes.c_void_p(-1),ctypes.byref(counters)):
+                    result.update(process_read_bytes=counters.read_bytes,process_write_bytes=counters.write_bytes)
+                return result
         else:
             import resource
             value = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-            return {'peak_rss_bytes': int(value * (1 if sys.platform == 'darwin' else 1024))}
+            result = {'peak_rss_bytes': int(value * (1 if sys.platform == 'darwin' else 1024))}
+            if sys.platform.startswith('linux'):
+                try:
+                    for line in Path('/proc/self/status').read_text().splitlines():
+                        if line.startswith('VmRSS:'):
+                            result['rss_bytes']=int(line.split()[1])*1024
+                            break
+                    for line in Path('/proc/self/io').read_text().splitlines():
+                        if line.startswith(('read_bytes:','write_bytes:')):
+                            key,amount=line.split(':',1)
+                            result['process_'+key]=int(amount)
+                except (OSError,ValueError):
+                    pass
+            return result
     except Exception:
         pass
     return {}  # Unsupported metrics must not affect acquisition.
@@ -152,7 +171,7 @@ class AcquisitionDiagnostics:
 
     def close(self):
         self.watchdog.close()
-        if self.batch_saved or self.phase_saved_base or self.failures or self.interruptions:
+        if self.batch_saved or self.phase_saved_base or self.failures or self.interruptions or getattr(self, 'text_progress', None):
             self.summary(self.batch_saved, final=True)
 
     def process_pause(self, evidence):
@@ -336,6 +355,9 @@ class AcquisitionDiagnostics:
             def mean(key):
                 values = [float(item[key]) for item in recent if key in item]
                 return sum(values)/len(values) if values else None
+            def quantile(key, q):
+                values = sorted(float(item[key]) for item in recent if key in item)
+                return values[min(len(values)-1,int((len(values)-1)*q))] if values else None
             now, cpu = time.monotonic(), time.process_time()
             elapsed, used = now-self.resource_sample[0], cpu-self.resource_sample[1]
             self.resource_sample = (now, cpu)
@@ -358,6 +380,9 @@ class AcquisitionDiagnostics:
                     'avg_backend_elapsed_seconds': self.timings['backend_elapsed_seconds']/self.timing_counts['backend_elapsed_seconds'] if self.timing_counts['backend_elapsed_seconds'] else None,
                     'recent_30s': {'responses':len(recent),
                         'mean_decoded_bytes':mean('decoded_bytes'),
+                        'backend_latency_p50':quantile('backend_elapsed_seconds',.5),
+                        'backend_latency_p95':quantile('backend_elapsed_seconds',.95),
+                        'backend_latency_p99':quantile('backend_elapsed_seconds',.99),
                         'mean_gate_wait_seconds':mean('gate_wait_seconds'),
                         'mean_backend_elapsed_seconds':mean('backend_elapsed_seconds')},
                     'process_cpu_seconds': time.process_time(),
@@ -417,7 +442,11 @@ class AcquisitionDiagnostics:
             self._append_history(detail, final=final)
         except OSError:
             pass
-        if self.callback:
+        if self.error_run is not None:
+            self.error_run.acquisition_sample(detail)
+        # Text health is persisted, not periodically printed. Media keeps its
+        # legacy behavior; acquisition progress supplies the text UI cadence.
+        if self.callback and self.kind != 'text':
             metrics = detail.get('acquisition', {})
             # The batch snapshot may predate a long scan or report phase.
             recent_rate = detail.get('operation_save_metrics', {}).get(

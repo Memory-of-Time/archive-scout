@@ -710,9 +710,12 @@ def _run_project(config, mode, stop_event, callback, resumed_request, error_run)
     owner_thread_id = threading.get_ident()
     last_progress_write = 0.0
     last_progress_stage = ""
+    last_text_detail = None
 
     def operation_callback(event: ProgressEvent) -> None:
-        nonlocal last_progress_write, last_progress_stage
+        nonlocal last_progress_write, last_progress_stage, last_text_detail
+        if event.stage == "download" and "operation_processed" in event.detail:
+            last_text_detail = dict(event.detail)
         owner = threading.get_ident() == owner_thread_id
         error_run.progress(event, owner=owner)
         if owner:
@@ -1219,14 +1222,28 @@ def _run_project(config, mode, stop_event, callback, resumed_request, error_run)
         try:
             end_session(acquisition_session_token)
         finally:
-            if error_run.directory is not None:
-                try:
-                    outcome = database.execute('SELECT status,message FROM operation_runs WHERE id=?',
-                                               (operation_run_id,)).fetchone()
-                    if outcome:
+            try:
+                outcome = database.execute('SELECT status,message FROM operation_runs WHERE id=?',
+                                           (operation_run_id,)).fetchone()
+                if outcome:
+                    if error_run.directory is not None:
                         error_run.status = outcome[0]
                         error_run.record('timeline', 'operation_outcome', {
                             'status': outcome[0], 'message': error_run.safe_text(outcome[1])})
-                except sqlite3.Error:
-                    pass
-            database.close()
+                    if original_callback and last_text_detail is not None:
+                        d = last_text_detail
+                        counts = d.get('processed_outcomes', {})
+                        skips = sum(counts.get(k, 0) for k in ('non_text_skip','other_skip','redirect_skip'))
+                        original_callback(ProgressEvent('text_acquisition_end',
+                            f"Text acquisition end | Operation {outcome[0]} | "
+                            f"{d['operation_processed']:+,} net processed | "
+                            f"{d.get('validated_saves_this_operation',0):,} validated saves | "
+                            f"{counts.get('confirmed_unavailable',0):,} newly unavailable | "
+                            f"{skips:,} newly skipped/routed | "
+                            f"Avg {d.get('operation_processed_rate',0):.1f} processed/s",
+                            detail={**d,'operation_status':outcome[0],'retain_notice':True}))
+            except Exception:
+                # Presentation/diagnostics must not change committed operation status.
+                pass
+            finally:
+                database.close()

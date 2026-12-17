@@ -8,7 +8,7 @@ import os
 import sqlite3
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from pathlib import Path
 from typing import Callable, Iterator
 
@@ -79,6 +79,7 @@ def _sqlite_write_busy(exc: BaseException) -> bool:
 
 
 def _scan_one(row: dict, jobs: list[ScanJob], extract_domains: bool = False) -> dict:
+    scan_started = time.monotonic()
     path = Path(row["path"])
     data = path.read_bytes()
     actual_hash = hashlib.sha256(data).hexdigest()
@@ -90,7 +91,8 @@ def _scan_one(row: dict, jobs: list[ScanJob], extract_domains: bool = False) -> 
         if not prove_file(path, row):
             raise PayloadIntegrityError(f"local retained body has no complete-transfer proof: capture {row['id']}")
     content_type = row.get("response_content_type") or row.get("mimetype") or ""
-    raw = decode_bytes(data, content_type)
+    decoding = {}
+    raw = decode_bytes(data, content_type, observation=decoding)
     replay_problem = classify_replay_content(raw, row.get("final_url") or "")
     if replay_problem:
         raise ArchivedErrorShell(replay_problem)
@@ -109,6 +111,7 @@ def _scan_one(row: dict, jobs: list[ScanJob], extract_domains: bool = False) -> 
         "links": links, "bytes_saved": len(data),
         "content_hash": actual_hash,
         "normalized_hash": hash_text(normalized["body"]), "analyses": analyses,
+        "decoding": decoding, "scan_seconds": time.monotonic()-scan_started,
         "domain_source": domain_text(raw,visible,links) if extract_domains else None,
     }
 
@@ -279,6 +282,14 @@ def scan_pending_saved(
     completed = 0
     successful = 0
     capacity_sample_at = time.monotonic()
+    scan_started = capacity_sample_at
+    last_update = scan_started
+    from ..error_runs import active_error_run
+    health_run = active_error_run.get()
+    if health_run is not None and health_run.diagnostic_directory is None:
+        health_run = None
+    scan_metrics = Counter()
+    encodings = Counter()
 
     with concurrent.futures.ThreadPoolExecutor(
         max_workers=worker_count, thread_name_prefix="archive-local-scan"
@@ -329,6 +340,7 @@ def scan_pending_saved(
                         future.cancel()
                     raise Stopped
                 scanned_paths = []
+                batch_encodings, batch_metrics = Counter(), Counter()
                 try:
                     # The acquisition owner and scanner coordinate their writes
                     # using a common mutex, while BEGIN IMMEDIATE claims the
@@ -366,12 +378,25 @@ def scan_pending_saved(
                                 from ..downloads.schedule import clear_retry
                                 clear_retry(database, result['capture_id'])
                                 scanned_paths.append(Path(result['path']))
+                                encoding = result.get('decoding', {}).get('encoding')
+                                if encoding:
+                                    batch_encodings[encoding] += 1
+                                batch_metrics['recovered_decoding'] += int(result.get('decoding',{}).get('recovered',False))
+                                batch_metrics['scan_seconds'] += result.get('scan_seconds',0.)
+                                batch_metrics['scan_bytes'] += result.get('bytes_saved',0)
+                                batch_metrics['matching_documents'] += int(any(
+                                    int(item.get('score') or 0)>=config.minimum_score and
+                                    not item.get('excluded') and not item.get('required_missing')
+                                    for item in result['analyses'].values()))
+
                             except Exception as exc:
                                 database.execute("ROLLBACK TO SAVEPOINT scout_capture_scan")
                                 if _sqlite_write_busy(exc):
                                     # Retry after the outer context rolls back.
                                     # Error logging here would hit the same lock.
                                     raise
+                                from ..content import TextDecodingError
+                                batch_metrics['decoding_failures'] += int(isinstance(exc,TextDecodingError))
                                 missing = isinstance(exc, (FileNotFoundError, PayloadIntegrityError, ArchivedErrorShell))
                                 if missing:
                                     database.execute(
@@ -421,11 +446,24 @@ def scan_pending_saved(
                 in_flight_bytes -= estimate
             completed += len(ready)
             successful += len(scanned_paths)
-            if callback and completed % 100 == 0:
-                callback(ProgressEvent(
-                    "scan", f"Locally scanned {successful:,} saved bodies; {completed-successful:,} scan attempts unresolved in this pass",
-                    successful, None,
-                ))
+            scan_metrics.update(batch_metrics)
+            encodings.update(batch_encodings)
+            now = time.monotonic()
+            detail = {'scan_attempts':len(ready), 'scan_completed':len(scanned_paths),
+                      'scan_unresolved_attempts':len(ready)-len(scanned_paths),
+                      'scan_inflight':len(futures), 'scan_more_queued':next_row is not None,
+                      'encodings':dict(batch_encodings), **batch_metrics}
+            if health_run is not None:
+                event = health_run.scan_progress(detail)
+                if callback and event:
+                    callback(event)
+            elif callback and (now-last_update >= 5 or not futures and next_row is None):
+                last_update = now
+                callback(ProgressEvent("scan",
+                    f"Local scanning | {successful:,} scanned | {successful/max(.001,now-scan_started):.1f} scans/s | "
+                    f"{scan_metrics['matching_documents']:,} matching | {completed-successful:,} unresolved attempts",
+                    detail={'scan_attempts':completed,'scan_completed':successful,
+                            'scan_unresolved_attempts':completed-successful,'encodings':dict(encodings),**scan_metrics}))
     return completed
 
 

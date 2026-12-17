@@ -52,6 +52,8 @@ class OperationEtaTracker:
         self.waiting = False
         self.last_progress: float | None = None
         self.plan: dict | None = None
+        self.text_eta = None
+        self.text_eta_seen = False
 
     def set_enabled(self, enabled: bool) -> None:
         if bool(enabled) != self.enabled:
@@ -64,6 +66,8 @@ class OperationEtaTracker:
         self.waiting = False
         self.samples.clear()
         self.plan = None
+        self.text_eta_seen = False
+        self.text_eta = None
 
     def _elapsed(self, now: float) -> float:
         if self.last_time is None:
@@ -91,6 +95,18 @@ class OperationEtaTracker:
             self.run_id = run_id
         if isinstance(detail.get("eta_plan"), dict):
             self.plan = detail["eta_plan"]
+        if event.stage == 'download' and 'eta_seconds' in detail:
+            self.stage = 'download'
+            self.current, self.total = event.current, event.total
+            self.text_eta_seen = True
+            self.text_eta = detail['eta_seconds']
+            self.last_time = now
+            self.last_progress = now
+            self.waiting = False
+            return
+        if self.text_eta_seen and event.stage in (_WAITING | _TELEMETRY | {'scan','acquisition_health','acquisition_stall','database_wait'}):
+            return
+        self.text_eta_seen = False
         if event.stage in _WAITING:
             self.active_time = self._elapsed(now)
             self.last_time = now
@@ -146,6 +162,8 @@ class OperationEtaTracker:
             return None
         if self.current >= self.total:
             return 0.0
+        if self.text_eta_seen:
+            return self.text_eta if self.last_time is not None and now-self.last_time <= 30 else None
         if len(self.samples) < 2:
             return None
         elapsed = self._elapsed(now) - self.samples[0][0]

@@ -114,3 +114,35 @@ MIT-licensed. Not affiliated with the Internet Archive.
 Current-selection Rescan and media discovery, full-read evidence checks, earliest-media admission, current retry decisions, corrected scoring and hostname search, generation-safe analysis, verified merge/import identities, bounded maintenance state, and independent optional full-hostname domain extraction. See `docs/V126_AUDIT_IMPLEMENTATION.md` for changes, costs and remaining limits.
 
 Projects migrate to schema 13 after a required backup. Keep an independent copy of project data.
+
+
+### Text acquisition observability (v1.3.4 add-on)
+
+The primary text-acquisition speed is **processed captures/sec**, a 30-second
+wall-clock rate of newly committed terminal outcomes (validated retained bodies,
+confirmed archive unavailability, non-text routing and legitimate policy skips).
+The separate saved/sec field remains the archival throughput metric. Temporary
+errors, requests, retries and existing terminal captures are not new progress.
+Explicit rechecks that reopen a terminal capture subtract from net progression.
+The acquisition average includes preparation and cooldown; the optional ETA uses
+up to 15 minutes of observed progression and stops extrapolating during stalls.
+Selected retry batches report their own scope, not whole-project completion.
+Routine text updates are emitted at roughly five-second intervals; individual
+health snapshots remain on disk, with one final operation line.
+
+When network diagnostics are enabled, `diagnostics/runs/<run-id>/` stores bounded
+structured histories linked to the existing Errors run ID. Sampled performance,
+transport, scanning, resource, database and anomaly records are JSONL; summary
+and environment are JSON. `diagnostics/latest.json` and `project_health.json`
+identify the latest measured scope and last project counter sample. Configure
+run retention with `ARCHIVE_SCOUT_DIAGNOSTIC_RUNS` (default 4, 1–32). Existing
+Errors and standalone diagnostic paths remain compatible. No schema change.
+
+Use **Export Audit Context** on the Dashboard or
+`python run_cli.py run PROJECT_JSON --mode diagnostics` for the shareable ZIP.
+The legacy `reports/diagnostics.zip` remains, mirrored into
+`diagnostics/exports/audit-context.zip`. Export includes checksummed bounded
+run histories, CSV views, sanitized settings, aggregate integrity/error evidence
+and bounded structured failure details; it excludes capture bodies, raw logs,
+the complete project DB and project.json. Review sensitive target/host metadata
+before sharing. Unsupported measurements are absent/null, not guessed.

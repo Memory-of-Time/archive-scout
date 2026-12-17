@@ -39,8 +39,8 @@ class CoalescingEventQueue(Generic[T]):
         return True
 
     def set_acquisition_interval(self, seconds: float) -> None:
-        if seconds not in (0.0, 0.5, 1.0):
-            raise ValueError('acquisition display interval must be every update, 0.5, or 1 second')
+        if seconds not in (0.0, 0.5, 1.0, 5.0):
+            raise ValueError('acquisition display interval must be every update, 0.5, 1, or 5 seconds')
         with self._lock:
             self._acquisition_interval = seconds
 

@@ -42,6 +42,7 @@ from .schedule import record_failure, clear_retry, prepare_retry_queue, select_d
 from .representation import LayerProof
 from .checkpoint import prove_file, write_receipt, discard_receipt, sync_directory
 from .diagnostics import AcquisitionDiagnostics
+from .progress import TextProgress
 from .power import SystemAwakeRequest
 from .redirects import make_replay_redirect_validator
 from .outcomes import text_unavailable
@@ -184,6 +185,7 @@ def prepare_download_rows(
     states: tuple[str, ...] = ("pending",),
     capture_ids: list[int] | None = None,
     *, progressive: bool = False, stop_event: threading.Event | None = None, write_lock=None,
+    on_skips=None,
 ) -> tuple[int | None, Iterator[sqlite3.Row] | Iterator[tuple[list[sqlite3.Row], int]]]:
     """Prepare a disk-backed queue, optionally one capture-ID window at a time.
 
@@ -270,6 +272,8 @@ def prepare_download_rows(
 
     where = " WHERE " + " AND ".join(clauses)
     columns = "SELECT c.id,c.original_url,c.mimetype,c.length"
+    if on_skips is not None:
+        columns += f",c.state,CASE WHEN c.state='error' THEN {text_unavailable()} ELSE 0 END AS was_unavailable"
     if progressive:
         high_water = database.execute("SELECT COALESCE(MAX(id),0) FROM captures").fetchone()[0]
         source = "captures c NOT INDEXED"
@@ -301,6 +305,7 @@ def prepare_download_rows(
         selected_ids: list[tuple[int, int, int]] = []
         binary_ids: list[tuple[int, str, str]] = []
         keyword_skips: list[tuple[str, int]] = []
+        new_skips = {"non_text_skip": 0, "other_skip": 0}
         robots_ids: list[tuple[str, int]] = []
         for row in chunk:
             capture_id = int(row["id"])
@@ -310,13 +315,17 @@ def prepare_download_rows(
             kind, evidence, confident = decision.resource_class, decision.reason, decision.confident
             if progressive and row["classified"] is None:
                 classifications.append((capture_id, kind, evidence, int(confident), now))
+            new_terminal = on_skips is not None and row["state"] not in ("skipped", "downloaded", "downloaded_unscanned") and not row["was_unavailable"]
             if robots:
+                new_skips["other_skip"] += int(new_terminal)
                 robots_ids.append((now, capture_id))
                 continue
             if binary:
+                new_skips["non_text_skip"] += int(new_terminal)
                 binary_ids.append((capture_id, kind, evidence))
                 continue
             if not eligible:
+                new_skips["other_skip"] += int(new_terminal)
                 keyword_skips.append((now, capture_id))
                 continue
             length = max(0, int(row["length"] or 0))
@@ -366,6 +375,9 @@ def prepare_download_rows(
                        WHERE capture_id=?""",
                     ((kind, evidence, now, capture_id) for capture_id, kind, evidence in binary_ids),
                 )
+        if on_skips is not None:
+            for outcome, count in new_skips.items():
+                on_skips(outcome, count)
         return len(selected_ids), len(robots_ids) + len(keyword_skips) + len(binary_ids)
 
     if progressive:
@@ -802,6 +814,8 @@ def download_archive(
     if not capture_ids:
         with database:
             database.execute("UPDATE captures SET state='pending' WHERE state='downloading'")
+    from .session import acquisition_client
+    meter, owns_meter = acquisition_client(("text_progress", id(database)), TextProgress)
     queue_started = time.monotonic()
     if callback and not capture_ids:
         callback(ProgressEvent("download_prepare", "Preparing disk-backed text acquisition queue; committed progress is retained."))
@@ -809,7 +823,7 @@ def download_archive(
     progressive = not capture_ids
     total, row_iter = prepare_download_rows(
         database, config, combined_patterns, states=states, capture_ids=capture_ids,
-        progressive=progressive, stop_event=stop_event, write_lock=database_write_lock,
+        progressive=progressive, stop_event=stop_event, write_lock=database_write_lock, on_skips=meter.record,
     )
     fresh_rows = deque()
     if progressive:
@@ -840,16 +854,11 @@ def download_archive(
     initial_queue_size = total
     database.commit()
     if not total:
+        event = meter.event(retained, excluded, unavailable, cumulative_total,
+            state="No eligible captures", selected=bool(capture_ids), force=True,
+            detail={"new_saves": 0, "operation_new_saves": meter.validated_saves, "queue_preparation_seconds": queue_preparation_seconds})
         if callback:
-            callback(ProgressEvent(
-                "download",
-                f"No captures eligible in this batch; text acquisition processed {retained+excluded+unavailable:,}/{cumulative_total:,}; "
-                f"retained {retained:,}; excluded/routed {excluded:,}; confirmed unavailable {unavailable:,}. This does not certify complete inventory or scanning.",
-                retained+excluded+unavailable, cumulative_total,
-                {"captures_retained": retained, "captures_excluded_or_routed": excluded,
-                 "captures_unavailable": unavailable, "captures_satisfied": retained+excluded+unavailable,
-                 "capture_total": cumulative_total, "new_saves": 0},
-            ))
+            callback(event)
         if not acquire_only:
             from ..scanning.pending import scan_pending_saved, _reconcile_legacy_pending
             if backfill is not None:
@@ -864,10 +873,28 @@ def download_archive(
     diagnostics, owns_diagnostics = acquisition_client(("text_observations", id(database)), lambda: AcquisitionDiagnostics(config.output_dir, callback,
                                          enabled=config.network.diagnostics))
     diagnostics.begin_batch(callback)
+    diagnostics.text_progress = meter
     deferred_media_signature = None
     if callback and config.network.diagnostics and not diagnostics.build_announced:
         callback(ProgressEvent('acquisition_health', f'Text acquisition build: {diagnostics.build}'))
         diagnostics.build_announced = True
+
+    notice_lock = threading.Lock()
+    notice_times = {}
+    notice_suppressed = {}
+    def notice(stage, message, key=None):
+        # Aggregate repeated notices, but do not hide novel categories or urgent blockers.
+        if not callback:
+            return
+        key = key or stage
+        now = time.monotonic()
+        with notice_lock:
+            if now-notice_times.get(key, -float("inf")) < 30:
+                notice_suppressed[key] = notice_suppressed.get(key, 0)+1
+                return
+            count = notice_suppressed.pop(key, 0)
+            notice_times[key] = now
+        callback(ProgressEvent(stage, message + (f" ({count:,} similar notices suppressed; see Errors.)" if count else "")))
 
     def on_retry(attempt: int, total_attempts: int, reason: str, wait_seconds: float) -> None:
         if callback:
@@ -878,7 +905,7 @@ def download_archive(
                 message = f"{reason}. Shared pause {attempt}{limit} for {wait_seconds:.1f}s; one recovery probe will run next…"
             else:
                 message = f"{reason}. Retry {attempt}/{total_attempts} in {wait_seconds:.1f}s…"
-            callback(ProgressEvent(stage, message))
+            notice(stage, message)
 
     from .session import acquisition_client
     # Settings may change between explicit operations, never between retries
@@ -905,7 +932,7 @@ def download_archive(
         coordinated_connection_recovery=config.network.coordinated_connection_recovery,
         connection_failure_threshold=config.network.connection_failure_pause_threshold,
         connection_retry_seconds=config.network.connection_retry_seconds,
-        network_callback=(lambda message: callback(ProgressEvent("network", message)) if callback else None),
+        network_callback=(lambda message: notice("network", message) if callback else None),
         response_callback=diagnostics.response,
     ))
     client.response_callback = diagnostics.response
@@ -991,8 +1018,6 @@ def download_archive(
     worker_tasks_started = network_turns_started = 0
     cancelled_before_request = cancelled_after_request = 0
     retry_backlog = RetryBacklogSampler(database, active_scope=progressive and config.network.persistent_retries)
-    last_connection_notice = -float("inf")
-    suppressed_connection_notices = 0
 
     def observe_owner(name, seconds):
         timing = owner_timings[name]
@@ -1093,9 +1118,20 @@ def download_archive(
                 with finished_lock:
                     actual_network_turns = network_turns_started + sum(
                         turn.physical_request_calls > 0 for turn in active_turns.values())
+                try:
+                    # Transactional dashboard counters are bounded by state,
+                    # not project size, and only read on periodic health samples.
+                    project_states = dict(database.execute(
+                        "SELECT state,SUM(n) FROM dashboard_capture_counts GROUP BY state"))
+                except sqlite3.Error:
+                    project_states = None
                 return {
+                    'project_capture_states':project_states,
                     **diagnostics.save_metrics(),
                     'transport': transport_health,
+                    **meter.metrics(),
+                    'scope_total': cumulative_total, 'scope_retained': retained,
+                    'scope_excluded': excluded, 'scope_unavailable': unavailable,
                     'host_gate': client.host_gate.snapshot(),
                     'dispatch_slots': transport.dispatch_slots(host_slots) if streamed else max_inflight,
                     'host_dispatch_slots': host_slots,
@@ -1106,7 +1142,7 @@ def download_archive(
                     'cancelled_before_request': cancelled_before_request,
                     'cancelled_after_request': cancelled_after_request,
                     'retry_backlog': retry_backlog.snapshot(force=batch_phase != 'acquiring'),
-                    'connection_notices_suppressed_since_notice': suppressed_connection_notices,
+                    'connection_notices_suppressed_since_notice': notice_suppressed.get('connection',0),
                     'download_delay_seconds': config.download_delay,
                     'queued_running_tasks': len(futures),
                     'running_tasks': sum(f.running() for f in futures),
@@ -1147,6 +1183,42 @@ def download_archive(
                                      for name, value in owner_timings.items()},
                 }
 
+            def publish_progress(*, force=False, state=None):
+                now = time.monotonic()
+                if not force and now-meter.last_emit < 5:
+                    return
+                if state is None:
+                    gate = client.host_gate.snapshot()
+                    if gate.get('remaining_pause', 0) > 0:
+                        state = f"Cooling down ({gate['remaining_pause']:.0f}s)"
+                        # Do not treat a countdown tick as a state transition.
+                        if not force and meter.last_state and meter.last_state.startswith("Cooling down") and now-meter.last_emit < 5:
+                            return
+                    elif gate.get('probe_required') or gate.get('recovery_probe') or (streamed and client.host_gate.dispatch_slots(max_inflight) < max_inflight):
+                        state = "Recovering"
+                    elif not futures and (fresh_remaining or parked):
+                        state = "Waiting"
+                    else:
+                        state = "Acquiring"
+                if not force and state == meter.last_state and now-meter.last_emit < 5:
+                    return
+                saved_rate = diagnostics.save_metrics()['recent_saves_per_second']
+                event = meter.event(retained, excluded, unavailable, cumulative_total,
+                    state=state, selected=bool(capture_ids), force=force, detail={
+                    "matched": matched, "failures": failures, "rolling_save_rate_30s": saved_rate,
+                    "invocation_save_rate": saved_this_pass/max(.001, now-started),
+                    "new_saves": saved_this_pass, "operation_new_saves": diagnostics.phase_saved_base+saved_this_pass,
+                    "attempt_outcomes": completed, "attempt_errors": failures,
+                    "unavailable_outcomes": unavailable_failures, "initial_queue_size": initial_queue_size,
+                    "admitted_attempts": total, "queue_preparation_seconds": queue_preparation_seconds,
+                    "operation_save_rate": saved_this_pass/max(.001, now-operation_started),
+                    "timing_samples": stage_stats["samples"],
+                    "avg_acquisition_seconds": stage_stats["network_and_pacing_seconds"]/max(1,stage_stats["samples"]),
+                    "avg_fsync_publish_seconds": stage_stats["file_fsync_publish_seconds"]/max(1,stage_stats["samples"]),
+                    "avg_database_commit_seconds": stage_stats["database_commit_seconds"]/max(1,stage_stats["samples"]),
+                })
+                if event and callback:
+                    callback(event)
             diagnostics.batch_metrics = batch_metrics
             diagnostics.watchdog.start()
     
@@ -1375,28 +1447,11 @@ def download_archive(
                                                       return_when=concurrent.futures.FIRST_COMPLETED)
                 if not done:
                     now = time.monotonic()
+                    publish_progress()
                     diagnostics.summary(saved_this_pass)
                     if callback and now-last_completion >= 30.0 and now-last_stall_message >= 30.0:
-                        status = client.host_gate.snapshot()
-                        transport_health = (client.transport.snapshot()
-                            if isinstance(getattr(client, "transport", None), ResilientTransport)
-                            else {})
-                        callback(ProgressEvent(
-                            "acquisition_stall",
-                            f"No completed text requests for {now-last_completion:.0f}s; "
-                            f"queued/running tasks {len(futures)}; "
-                            f"workers waiting at Wayback gate {status['waiting_workers']}; "
-                            f"probe active {status['recovery_probe']}; "
-                            f"host pause {status['remaining_pause']:.1f}s; "
-                            f"host recovery required {status['probe_required']}; reason {status['reason'] or 'none'}; "
-                            f"last successful save {diagnostics.save_age()}; "
-                            f"backend waiters {transport_health.get('backend_waiters', '?')}; "
-                            f"backend probes {transport_health.get('probe_backends', ())}; "
-                            f"oldest backend probe {transport_health.get('oldest_probe_seconds', '?')}s; "
-                            f"cooling backends {transport_health.get('cooling_backends', ())}; "
-                            f"backend cooldown max {transport_health.get('cooldown_seconds', '?')}s. "
-                            "Remaining worker occupancy may be network, filesystem, scanner, or DB work."
-                        ))
+                        notice("acquisition_stall", f"No completed text requests for {now-last_completion:.0f}s; "
+                               f"{len(futures)} in-flight. See Diagnostics for dispatch and transport details.")
                         last_stall_message = now
                     continue
                 last_completion = time.monotonic()
@@ -1411,6 +1466,7 @@ def download_archive(
                     observe_owner('completed_wait', max(0.0, outcome_started - finished))
                     logical_outcomes += 1
                     outcome_state = None
+                    outcome_kind = None
                     retained_after_failure = None
                     try:
                         result = future.result()
@@ -1433,6 +1489,7 @@ def download_archive(
                                 retained_after_failure = result
                             raise
                         saved_this_pass += 1
+                        meter.validated_saves += 1
                         outcome_state = 'downloaded_unscanned'
                         if scanner_thread is not None:
                             scanner_wakeup.set()
@@ -1466,6 +1523,7 @@ def download_archive(
                         continue
                     except NonTextResponse as exc:
                         outcome_state = 'skipped'
+                        outcome_kind = 'non_text_skip'
                         diagnostics.capture_outcome(row, 'routed_non_text')
                         with database_write_lock, database:
                             database.execute("UPDATE captures SET state='skipped',updated_at=? WHERE id=?", (utc_now(),row["id"]))
@@ -1516,10 +1574,8 @@ def download_archive(
                                 config.network.retry_max_seconds,
                                 not_before=(float(exc.not_before_epoch) if getattr(exc, 'not_before_epoch', None) is not None
                                             else time.time()+float(getattr(exc, "waited", 0) or 0)), stage_ready=not progressive)
-                        if callback:
-                            callback(ProgressEvent("rate_limit",
-                                f"HTTP {exc.status}. Shared pause {client.host_gate.remaining():.1f}s. "
-                                "Capture checkpointed. Local scanning continues."))
+                        notice("rate_limit", f"HTTP {exc.status}. Shared pause {client.host_gate.remaining():.0f}s. "
+                               "Capture checkpointed; local scanning continues.", key=f"http-{exc.status}")
                     except (Stopped, concurrent.futures.CancelledError) as exc:
                         # Stop cancels admission, not owner accounting. Drain
                         # completed results and their receipts before returning.
@@ -1556,6 +1612,7 @@ def download_archive(
                             diagnostics.failure(row, exc.category, exc)
                         else:
                             outcome_state = 'skipped'
+                            outcome_kind = 'redirect_skip'
                             diagnostics.capture_outcome(row, exc.category, exc)
                             with database_write_lock, database:
                                 database.execute("UPDATE captures SET state='skipped',final_url=?,updated_at=? WHERE id=?",
@@ -1564,8 +1621,7 @@ def download_archive(
                                     (utc_now(), row["id"]))
                                 clear_retry(database, int(row["id"]))
                                 resolve_errors(database, capture_id=int(row["id"]), operations=("download",))
-                            if callback:
-                                callback(ProgressEvent("redirect_skipped", f"Skipped redirected text URL: {row['original_url']}"))
+                            # Individual redirects remain in the structured error timeline.
                     except Exception as exc:
                         if _storage_full(exc):
                             for pending in futures:
@@ -1643,17 +1699,8 @@ def download_archive(
                                     http_status=status,
                                 )
                         diagnostics.failure(row, category, exc)
-                        if callback and should_surface_site_issue(category):
-                            if category != 'connection':
-                                callback(ProgressEvent("site_issue", issue_message))
-                            elif time.monotonic() - last_connection_notice >= 30:
-                                suffix = (f" ({suppressed_connection_notices:,} similar notices suppressed; "
-                                          "exact errors retained.)") if suppressed_connection_notices else ""
-                                callback(ProgressEvent("site_issue", issue_message + suffix))
-                                last_connection_notice = time.monotonic()
-                                suppressed_connection_notices = 0
-                            else:
-                                suppressed_connection_notices += 1
+                        if should_surface_site_issue(category) and category not in {'missing_capture','robots_blocked','wayback_excluded'}:
+                            notice("site_issue", issue_message, key=category)
                         if retained_after_failure is not None:
                             scanner_wakeup.set()
                     completed += 1
@@ -1669,62 +1716,14 @@ def download_archive(
                     was_retained = row['state'] in {'downloaded','downloaded_unscanned'}
                     retained += int(outcome_state in {'downloaded','downloaded_unscanned'}) - int(was_retained)
                     excluded += int(outcome_state == 'skipped') - int(row['state'] == 'skipped')
-                    elapsed = max(0.001, time.monotonic() - started)
-                    # This measures successfully committed *recent* saves,
-                    # not an invocation average diluted by hours of indexing,
-                    # waiting, or older network faults. No database reads.
-                    now = time.monotonic()
-                    diagnostics.summary(saved_this_pass)
-                    rate = diagnostics.save_metrics()['recent_saves_per_second']
-                    invocation_rate = saved_this_pass / elapsed
-                    cumulative_completed = max(0, min(cumulative_total, retained + excluded + unavailable))
+                    terminal = (outcome_kind or 'other_skip') if outcome_state == 'skipped' else (
+                        'saved' if outcome_state in {'downloaded','downloaded_unscanned'} else
+                        'confirmed_unavailable' if is_unavailable else None)
+                    meter.transition(bool(was_retained or row['state'] == 'skipped' or row['was_unavailable']), terminal)
                     observe_owner('outcome', time.monotonic() - outcome_started)
                     callback_started = time.monotonic()
-                    if callback:
-                        callback(
-                            ProgressEvent(
-                                "download",
-                                f"{'Retry batch' if capture_ids else 'Text acquisition'} processed {cumulative_completed:,}/{cumulative_total:,}; "
-                                f"retained {retained:,}; excluded/routed {excluded:,}; "
-                                f"attempt outcomes {completed:,}/{total:,}; newly saved {saved_this_pass:,}; "
-                                f"operation new saves {diagnostics.phase_saved_base+saved_this_pass:,}; "
-                                f"matches committed asynchronously; errors {failures:,}; recent successful saves {rate:.1f}/s (30s); "
-                                f"confirmed unavailable {unavailable:,}; "
-                                f"acquisition average {invocation_rate:.1f}/s; "
-                                f"batch average including preparation {saved_this_pass/max(.001,now-operation_started):.1f}/s",
-                                cumulative_completed,
-                                cumulative_total,
-                                {
-                                    "matched": matched,
-                                    "failures": failures,
-                                    "rate": rate,
-                                    "rolling_save_rate_30s": rate,
-                                    "invocation_save_rate": invocation_rate,
-                                    "new_saves": saved_this_pass,
-                                    "operation_new_saves": diagnostics.phase_saved_base+saved_this_pass,
-                                    "retry_batch": bool(capture_ids),
-                                    "captures_satisfied": cumulative_completed,
-                                    "captures_retained": retained,
-                                    "captures_unavailable": unavailable,
-                                    "captures_excluded_or_routed": excluded,
-                                    "capture_total": cumulative_total,
-                                    "attempt_outcomes": completed,
-                                    "attempt_errors": failures,
-                                    "unavailable_outcomes": unavailable_failures,
-                                    "initial_queue_size": initial_queue_size,
-                                    "admitted_attempts": total,
-                                    "queue_preparation_seconds": queue_preparation_seconds,
-                                    "operation_save_rate": saved_this_pass/max(.001, now-operation_started),
-                                    "timing_samples": stage_stats["samples"],
-                                    "avg_acquisition_seconds": (stage_stats["network_and_pacing_seconds"] /
-                                        max(1, stage_stats["samples"])),
-                                    "avg_fsync_publish_seconds": (stage_stats["file_fsync_publish_seconds"] /
-                                        max(1, stage_stats["samples"])),
-                                    "avg_database_commit_seconds": (stage_stats["database_commit_seconds"] /
-                                        max(1, stage_stats["samples"])),
-                                },
-                            )
-                        )
+                    publish_progress()
+                    diagnostics.summary(saved_this_pass)
                     observe_owner('callback', time.monotonic() - callback_started)
             if admission_failure is not None:
                 raise admission_failure
@@ -1755,7 +1754,11 @@ def download_archive(
                 client.close()
             if scanner_thread is not None and reconciliation_finished:
                 mark_reconciled(database, config)
-            diagnostics.finish_batch(saved_this_pass, force=batch_failure is not None, final=owns_diagnostics)
+            if 'publish_progress' in locals():
+                publish_progress(force=True,
+                    state="Stopped" if isinstance(batch_failure, Stopped) else "Interrupted" if batch_failure else
+                    "Batch finished")
+            diagnostics.finish_batch(saved_this_pass, force=True, final=owns_diagnostics)
         finally:
             # Cleanup errors must not leave the operational heartbeat running,
             # including when optional diagnostic file output is disabled.

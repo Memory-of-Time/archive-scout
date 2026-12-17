@@ -79,7 +79,7 @@ MODE_HELP = {
     "integrity": "Checks saved files and database links without deleting project data.",
     "repair": "Creates a safety backup, repairs stuck states and missing-file records, and rebuilds full-text indexes.",
     "backup": "Creates a consistent SQLite backup inside the project backup folder.",
-    "diagnostics": "Exports a diagnostic ZIP with sanitized settings, integrity information, recent errors, and network events.",
+    "diagnostics": "Exports audit context with structured run diagnostics, sanitized settings, integrity information, and recent errors.",
     "import_folder": "Imports an existing folder of saved HTML and text pages into this project.",
     "media_all": "Indexes and downloads the selected image and video extensions.",
     "media_index": "Indexes selected image and video URLs without downloading the files.",
@@ -351,7 +351,7 @@ class ArchiveScoutApp(tk.Tk):
         self.dashboard_media_policy_var = tk.StringVar(value="Supplemental media is disabled for text runs.")
         self.dashboard_refresh_mode_var = tk.StringVar(value="manual")
         self.dashboard_refresh_seconds_var = tk.StringVar(value="10")
-        self.acquisition_update_seconds_var = tk.StringVar(value="0.5")
+        self.acquisition_update_seconds_var = tk.StringVar(value="5")
         self.show_error_activity_var = tk.BooleanVar(value=True)
         self.dashboard_eta_enabled_var = tk.BooleanVar(value=False)
         self.dashboard_eta_var = tk.StringVar(value="Estimated time remaining: off")
@@ -536,10 +536,10 @@ class ArchiveScoutApp(tk.Tk):
         refresh_mode.bind("<<ComboboxSelected>>", lambda _e: self._dashboard_refresh_settings_changed())
         refresh_interval.bind("<<ComboboxSelected>>", lambda _e: self._dashboard_refresh_settings_changed())
         refresh_interval.bind("<FocusOut>", lambda _e: self._dashboard_refresh_settings_changed())
-        ttk.Label(refresh_controls, text="Text acquisition updates:").grid(row=1, column=0, sticky="w", pady=(6, 0))
+        ttk.Label(refresh_controls, text="Text acquisition display interval:").grid(row=1, column=0, sticky="w", pady=(6, 0))
         acquisition_interval = ttk.Combobox(
             refresh_controls, textvariable=self.acquisition_update_seconds_var,
-            values=("Every available update", "0.5", "1"), state="readonly", width=22,
+            values=("Every available update", "0.5", "1", "5"), state="readonly", width=22,
         )
         acquisition_interval.grid(row=1, column=1, columnspan=2, sticky="w", pady=(6, 0))
         acquisition_interval.bind("<<ComboboxSelected>>", lambda _e: self._acquisition_update_changed())
@@ -549,7 +549,7 @@ class ArchiveScoutApp(tk.Tk):
         ttk.Button(actions, text="Restore a backup…", command=self.restore_backup_ui).pack(fill="x", pady=3)
         ttk.Button(actions, text="Check integrity", command=lambda: self.start(self.build_config(require_keywords=False), "integrity")).pack(fill="x", pady=3)
         ttk.Button(actions, text="Repair and rebuild indexes", command=lambda: self.start(self.build_config(require_keywords=False), "repair")).pack(fill="x", pady=3)
-        ttk.Button(actions, text="Export diagnostics", command=lambda: self.start(self.build_config(require_keywords=False), "diagnostics")).pack(fill="x", pady=3)
+        ttk.Button(actions, text="Export Audit Context", command=lambda: self.start(self.build_config(require_keywords=False), "diagnostics")).pack(fill="x", pady=3)
         quick = ttk.LabelFrame(tab, text="Quick start", padding=12)
         quick.grid(row=6, column=2, columnspan=2, sticky="nsew", pady=(14, 0), padx=(6, 0))
         quick_text = (
@@ -2099,8 +2099,10 @@ class ArchiveScoutApp(tk.Tk):
                     if not self.events.display_engine_event(event):
                         continue
                     self.update_dashboard_from_progress(event)
-                    self.status_var.set(event.message)
                     self.log(event.message)
+                    if event.stage == "scan" and event.detail.get("scan_attempts") is not None:
+                        continue
+                    self.status_var.set(event.message)
                     if event.current is not None and event.total:
                         self.progress.configure(mode="determinate")
                         self.progress_var.set(event.current / event.total * 100)
@@ -3165,9 +3167,9 @@ class ArchiveScoutApp(tk.Tk):
                 self.font_scale_var.set(str(appearance["font_scale"]))
             self.dashboard_refresh_mode_var.set(appearance.get("dashboard_refresh_mode", "manual"))
             self.dashboard_refresh_seconds_var.set(str(appearance.get("dashboard_refresh_seconds", 10)))
-            selected = str(appearance.get("acquisition_update_seconds", "0.5"))
-            if selected not in {"Every available update", "0.5", "1"}:
-                selected = "0.5"
+            selected = str(appearance.get("acquisition_update_seconds", "5"))
+            if selected not in {"Every available update", "0.5", "1", "5"}:
+                selected = "5"
             self.show_error_activity_var.set(bool(appearance.get("show_error_activity", True)))
             self.events.show_error_updates = self.show_error_activity_var.get()
             self.acquisition_update_seconds_var.set(selected)

@@ -109,7 +109,7 @@ def _recover_text(data: bytes, encoding: str, *, preview: bool = False) -> str:
     return text
 
 
-def decode_bytes(data: bytes, content_type: str = "", *, detect_missing_charset: bool = True) -> str:
+def decode_bytes(data: bytes, content_type: str = "", *, detect_missing_charset: bool = True, observation: dict | None = None) -> str:
     """Choose one interpretation; preserve valid runs around isolated bad bytes.
 
     BOMs are authoritative. Strict valid UTF-8 is strong byte evidence; a
@@ -117,6 +117,10 @@ def decode_bytes(data: bytes, content_type: str = "", *, detect_missing_charset:
     valid sequences. Explicit legacy encodings precede statistical guesses.
     Never concatenate competing interpretations into searchable text.
     """
+    def chosen(value, codec, recovered=False):
+        if observation is not None:
+            observation.update(encoding=codec, recovered=recovered)
+        return value
     for bom, encoding in (
         (b"\xef\xbb\xbf", "utf-8-sig"),
         (b"\xff\xfe\x00\x00", "utf-32"),
@@ -126,9 +130,9 @@ def decode_bytes(data: bytes, content_type: str = "", *, detect_missing_charset:
     ):
         if data.startswith(bom):
             try:
-                return data.decode(encoding)
+                return chosen(data.decode(encoding), encoding)
             except UnicodeError:
-                return _recover_text(data, encoding, preview=not detect_missing_charset)
+                return chosen(_recover_text(data, encoding, preview=not detect_missing_charset), encoding, True)
 
     declarations = []
     head = data[:4096].decode("ascii", "ignore")
@@ -148,18 +152,18 @@ def decode_bytes(data: bytes, content_type: str = "", *, detect_missing_charset:
     for codec in declarations:
         if codec.startswith(("utf-16", "utf-32")):
             try:
-                return data.decode(codec)
+                return chosen(data.decode(codec), codec)
             except UnicodeError:
-                return _recover_text(data, codec, preview=not detect_missing_charset)
+                return chosen(_recover_text(data, codec, preview=not detect_missing_charset), codec, True)
     for codec in declarations:
         if codec.startswith("iso2022") or codec in {"hz", "utf-7"}:
             try:
-                return data.decode(codec)
+                return chosen(data.decode(codec), codec)
             except UnicodeError:
-                return _recover_text(data, codec, preview=not detect_missing_charset)
+                return chosen(_recover_text(data, codec, preview=not detect_missing_charset), codec, True)
     try:
         utf8 = data.decode("utf-8")
-        return utf8
+        return chosen(utf8, "utf-8")
     except UnicodeDecodeError as exc:
         # A long ASCII header can precede the first legacy-encoded characters.
         sample_start = max(0, exc.start - 1024)
@@ -176,11 +180,11 @@ def decode_bytes(data: bytes, content_type: str = "", *, detect_missing_charset:
         for codec in declarations:
             if codec in legacy:
                 try:
-                    return data.decode(codec)
+                    return chosen(data.decode(codec), codec)
                 except UnicodeError:
                     pass
     if utf8_like:
-        return _recover_text(data, "utf-8", preview=not detect_missing_charset)
+        return chosen(_recover_text(data, "utf-8", preview=not detect_missing_charset), "utf-8", True)
 
     # A valid conflicting legacy declaration beats a UTF-8 label that is
     # contradicted by the body. Otherwise preserve the declared UTF-8 runs.
@@ -188,7 +192,7 @@ def decode_bytes(data: bytes, content_type: str = "", *, detect_missing_charset:
         if codec == "utf-8":
             continue
         try:
-            return data.decode(codec)
+            return chosen(data.decode(codec), codec)
         except (UnicodeError, LookupError):
             pass
     if "utf-8" in declarations:
@@ -207,12 +211,12 @@ def decode_bytes(data: bytes, content_type: str = "", *, detect_missing_charset:
             # explicit multibyte label, especially on mostly ASCII HTML.
             if not preferred or codec in {"gb18030", "big5", "big5hkscs", "utf-8", "shift_jis", "euc_jp", "euc_kr"}:
                 try:
-                    return data.decode(codec)
+                    return chosen(data.decode(codec), codec)
                 except (UnicodeError, LookupError):
                     if codec in legacy and not preferred:
-                        return _recover_text(data, codec)
+                        return chosen(_recover_text(data, codec), codec, True)
     if preferred:
-        return _recover_text(data, preferred, preview=not detect_missing_charset)
+        return chosen(_recover_text(data, preferred, preview=not detect_missing_charset), preferred, True)
     if detect_missing_charset and not declarations:
         # Short undeclared GB/Big5 pages may be byte-valid in several encodings.
         # With weak detection, silently choosing Latin-1 would create false
@@ -227,9 +231,9 @@ def decode_bytes(data: bytes, content_type: str = "", *, detect_missing_charset:
             if sum(m.end()-m.start() for m in re.finditer(r"[\u3400-\u9fff]+", alternative)) >= 2:
                 raise TextDecodingError("undeclared ambiguous legacy Chinese encoding; charset evidence required")
     try:
-        return data.decode("windows-1252")
+        return chosen(data.decode("windows-1252"), "windows-1252")
     except UnicodeDecodeError:
-        return data.decode("latin-1")
+        return chosen(data.decode("latin-1"), "latin-1")
 
 
 def _binary_signature(data: bytes) -> bool:
