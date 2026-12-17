@@ -54,7 +54,11 @@ def site_issue_message(category: str, url: str, stage: str, status: int | None =
         detail = "Wayback redirected to a non-replay page instead of the requested archived capture."
     elif category == "rate_limit":
         detail = "Wayback is rate-limiting requests; Archive Scout will preserve work and retry according to the configured policy."
-    elif category in {"timeout", "connection", "http_server_error", "ssl"}:
+    elif category == "connection":
+        return (f"Wayback connection problem during {stage} for archived origin {host}. "
+                "The network connection is to the replay/CDX endpoint (or configured proxy), "
+                "not necessarily the archived origin. Work remains retryable.")
+    elif category in {"timeout", "http_server_error", "ssl"}:
         detail = "This appears to be a transient access problem and can be retried later."
     else:
         detail = "Wayback rejected or could not serve this request."

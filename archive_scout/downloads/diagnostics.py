@@ -36,7 +36,7 @@ def build_fingerprint():
                  'cdx/client.py', 'database/dashboard.py', 'database/schema.py', 'ui/dashboard.py',
                  'cdx/indexer.py', 'cdx/status.py', 'cdx/media_discovery.py', 'cdx/media_formats.py',
                  'media/indexer.py', 'media/downloader.py', 'media/recovery.py', 'media/embedded_pages.py', 'scanning/pending.py', 'scanning/capacity.py', 'domains.py', 'scanning/scoring.py', 'operations.py', 'retry_budget.py',
-                 'error_runs.py'):
+                 'error_runs.py', 'content.py', 'scanning/repair.py', 'downloads/retry.py'):
         path = root / name
         if path.is_file():
             try:

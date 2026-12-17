@@ -32,6 +32,36 @@ from .scoring import analyze_content, prepare_analysis_fields
 SCAN_BYTE_BUDGET = 64 * 1024 * 1024
 
 
+# Persist processing retries in the existing scoped error ledger. Local bytes
+# remain downloaded_unscanned (retained but NOT complete). Old unscoped scan
+# errors get a fresh retry budget after upgrading the decoder.
+SCAN_RETRY_SCOPE = "scan-processing-v2"
+SCAN_RETRY_LIMIT = 3
+SCAN_RETRY_ELIGIBLE = """NOT EXISTS (
+    SELECT 1 FROM errors e WHERE e.capture_id=c.id AND e.operation='scan'
+    AND e.category='scan_failure' AND e.resolved=0
+    AND e.index_scope='scan-processing-v2'
+    AND (e.attempt_count>=3 OR julianday(e.last_seen) >
+         julianday('now') - CASE WHEN e.attempt_count=1 THEN 2.0 ELSE 10.0 END/86400.0)
+)"""
+
+
+def requeue_processing_failures(database, capture_ids=None):
+    """Explicit retry; preserve old attempt totals and unresolved evidence."""
+    clauses = ["operation='scan'", "category='scan_failure'", "resolved=0",
+               "index_scope=?", "capture_id IN (SELECT id FROM captures WHERE state='downloaded_unscanned')"]
+    params = [SCAN_RETRY_SCOPE]
+    if capture_ids is not None:
+        if not capture_ids:
+            return 0
+        clauses.append("capture_id IN (" + ",".join("?" for _ in capture_ids) + ")")
+        params.extend(capture_ids)
+    with database:
+        return database.execute(
+            "UPDATE errors SET index_scope=index_scope || '-history-' || id WHERE " +
+            " AND ".join(clauses), params).rowcount
+
+
 def _sqlite_write_busy(exc: BaseException) -> bool:
     """SQLite busy/locked, including extended BUSY_SNAPSHOT, is not a scan error.
 
@@ -150,7 +180,7 @@ def _reconcile_legacy_pending(database: sqlite3.Connection, config, stop_event=N
         mark_reconciled(database, config)
 
 
-def _pending_rows(database: sqlite3.Connection, config) -> Iterator[dict]:
+def _pending_rows(database: sqlite3.Connection, config, capture_ids=None) -> Iterator[dict]:
     """Keyset scan over the active inventory; cursor memory is bounded."""
     signature = cdx_query_signature(config)
     targets = list(config.targets)
@@ -159,6 +189,9 @@ def _pending_rows(database: sqlite3.Connection, config) -> Iterator[dict]:
     cursor_id = 0
     cursor_time = ''
     target_slots = ",".join("?" for _ in targets)
+    if capture_ids == []:
+        return
+    selection = (" AND c.id IN (" + ",".join("?" for _ in capture_ids) + ")") if capture_ids else ""
     while True:
         batch = database.execute(
             """SELECT c.id,c.timestamp,c.original_url,c.mimetype,c.length,c.digest,d.path,
@@ -169,12 +202,13 @@ def _pending_rows(database: sqlite3.Connection, config) -> Iterator[dict]:
                LEFT JOIN documents d ON d.capture_id=c.id
                LEFT JOIN capture_payload_evidence v ON v.capture_id=c.id
                WHERE c.state='downloaded_unscanned'
+               AND """ + SCAN_RETRY_ELIGIBLE + """
                AND c.query_signature=? AND c.timestamp BETWEEN ? AND ? AND EXISTS (SELECT 1 FROM targets t
                    WHERE t.pattern IN (""" + target_slots + """) AND
                    (t.id=c.target_id OR EXISTS (SELECT 1 FROM capture_target_membership m
                        WHERE m.capture_id=c.id AND m.target_id=t.id)))
-               AND (c.timestamp,c.id)>(?,?) ORDER BY c.timestamp,c.id LIMIT 500""",
-            (signature, config.from_date, config.to_date, *targets, cursor_time, cursor_id),
+               AND (c.timestamp,c.id)>(?,?)""" + selection + " ORDER BY c.timestamp,c.id LIMIT 500",
+            (signature, config.from_date, config.to_date, *targets, cursor_time, cursor_id, *(capture_ids or [])),
         ).fetchall()
         if not batch:
             return
@@ -197,6 +231,7 @@ def scan_pending_saved(
     workers: int | None = None,
     write_lock: threading.Lock | None = None,
     reconcile_legacy: bool = True,
+    capture_ids: list[int] | None = None,
 ) -> int:
     """Scan after acquisition; unaffected by Wayback's request admission clock.
 
@@ -205,8 +240,9 @@ def scan_pending_saved(
     """
     signature = cdx_query_signature(config)
     targets = list(config.targets)
-    if not targets:
+    if not targets or capture_ids == []:
         return 0
+    selection = (" AND c.id IN (" + ",".join("?" for _ in capture_ids) + ")") if capture_ids else ""
     target_slots = ",".join("?" for _ in targets)
     # The expensive historical gap reconciliation is strictly once per
     # connection/scope, not on every background scanner wake.
@@ -225,11 +261,12 @@ def scan_pending_saved(
     has_pending = database.execute(
         """SELECT 1 FROM captures c
            WHERE c.state='downloaded_unscanned'
+             AND """ + SCAN_RETRY_ELIGIBLE + """
              AND c.query_signature=? AND c.timestamp BETWEEN ? AND ? AND EXISTS (SELECT 1 FROM targets t
                  WHERE t.pattern IN (""" + target_slots + """) AND
                  (t.id=c.target_id OR EXISTS (SELECT 1 FROM capture_target_membership m
-                   WHERE m.capture_id=c.id AND m.target_id=t.id))) LIMIT 1""",
-        (signature, config.from_date, config.to_date, *targets),
+                   WHERE m.capture_id=c.id AND m.target_id=t.id)))""" + selection + " LIMIT 1",
+        (signature, config.from_date, config.to_date, *targets, *(capture_ids or [])),
     ).fetchone()
     if not has_pending:
         return 0
@@ -237,9 +274,10 @@ def scan_pending_saved(
     from .capacity import scan_capacity
     worker_count, estimated_budget = scan_capacity(workers, SCAN_BYTE_BUDGET)
     max_inflight = worker_count * 2
-    rows = iter(_pending_rows(database, config))
+    rows = iter(_pending_rows(database, config, capture_ids))
     next_row = next(rows, None)
     completed = 0
+    successful = 0
     capacity_sample_at = time.monotonic()
 
     with concurrent.futures.ThreadPoolExecutor(
@@ -340,14 +378,24 @@ def scan_pending_saved(
                                         "UPDATE captures SET state='error',updated_at=? WHERE id=?",
                                         (utc_now(), row["id"]),
                                     )
-                                record_error(
+                                error_id = record_error(
                                     database, "scan", ("local_integrity_failure" if isinstance(exc, PayloadIntegrityError)
                                      else "invalid_archive_replay" if isinstance(exc, ArchivedErrorShell)
                                      else "missing_local_file" if missing else "scan_failure"),
                                     repr(exc), capture_id=row["id"],
                                     retryable=not isinstance(exc, ArchivedErrorShell)
                                         or str(exc) == "origin_unavailable",
+                                    index_scope=None if missing else SCAN_RETRY_SCOPE,
                                 )
+                                if not missing:
+                                    attempts = database.execute(
+                                        "SELECT attempt_count FROM errors WHERE id=?", (error_id,)
+                                    ).fetchone()[0]
+                                    if attempts >= SCAN_RETRY_LIMIT:
+                                        database.execute(
+                                            "UPDATE errors SET message=message || ? WHERE id=?",
+                                            (" [local scan held after bounded retries; retained bytes; retry via Errors or scan-repair PROJECT_JSON --retry-held]", error_id),
+                                        )
                             finally:
                                 database.execute("RELEASE SAVEPOINT scout_capture_scan")
                     break
@@ -372,10 +420,11 @@ def scan_pending_saved(
                 futures.pop(future)
                 in_flight_bytes -= estimate
             completed += len(ready)
+            successful += len(scanned_paths)
             if callback and completed % 100 == 0:
                 callback(ProgressEvent(
-                    "scan", f"Locally scanned {completed:,} saved bodies in this pass",
-                    completed, None,
+                    "scan", f"Locally scanned {successful:,} saved bodies; {completed-successful:,} scan attempts unresolved in this pass",
+                    successful, None,
                 ))
     return completed
 

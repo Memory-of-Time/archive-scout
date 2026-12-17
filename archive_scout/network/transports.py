@@ -22,6 +22,7 @@ import urllib.request
 from collections import Counter
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import wraps
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -311,6 +312,22 @@ def _ssl_context() -> ssl.SSLContext:
     return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT) if truststore else ssl.create_default_context()
 
 
+def _observe_body_phase(function):
+    @wraps(function)
+    def measured(*args, **kwargs):
+        controls = _backend_controls.get()
+        if controls is None or controls.connection_callback is None:
+            return function(*args, **kwargs)
+        started = time.monotonic()
+        try:
+            return function(*args, **kwargs)
+        finally:
+            _connection_observation("body_phase_ms", int((time.monotonic()-started)*1000))
+            _connection_observation("body_phase_samples")
+    return measured
+
+
+@_observe_body_phase
 def _read_limited(chunks: Iterable[bytes], max_bytes: int, stop_event: threading.Event, deadline=None) -> bytearray:
     data = bytearray()
     for chunk in chunks:
@@ -330,6 +347,7 @@ def _read_limited(chunks: Iterable[bytes], max_bytes: int, stop_event: threading
 
 
 
+@_observe_body_phase
 def _write_limited(
     chunks: Iterable[bytes],
     destination: Path,
@@ -818,6 +836,7 @@ class _BackendControls:
     response_headers_callback: Callable[[int, dict], None] | None = None
     connection_callback: Callable[[str, int], None] | None = None
     call_serial: int = 0
+    call_started: float = 0.0
     call_has_headers: bool = False
     call_connection_observed: bool = False
     response_fields: dict | None = None
@@ -831,6 +850,60 @@ def _connection_observation(event: str, amount: int = 1) -> None:
     controls = _backend_controls.get()
     if controls is not None and controls.connection_callback is not None:
         controls.connection_callback(event, amount)
+
+
+# Only active text replay turns; CDX and media behavior remain unchanged.
+REPLAY_DRAIN_BYTES = 16 * 1024
+REPLAY_DRAIN_SECONDS = 0.20
+_cleanup_deadline: ContextVar[float | None] = ContextVar("cleanup_deadline", default=None)
+
+
+def _read_timeout():
+    remaining = replay_timeout()
+    end = _cleanup_deadline.get()
+    if end is not None:
+        budget = end - time.monotonic()
+        if budget <= 0:
+            raise TimeoutError("bounded response cleanup expired")
+        return budget if remaining is None else min(remaining, budget)
+    return remaining
+
+
+def _drain_replay_response(response, stop_event, *, httpx_backend):
+    """Try to consume only small, known-length raw bodies; never mask status."""
+    if (replay_turn.get() is None or stop_event.is_set()
+            or os.environ.get("ARCHIVE_SCOUT_DRAIN_REPLAY", "1") == "0"):
+        return False
+    fields = response.headers
+    length = str(fields.get("Content-Length", ""))
+    if (not length.isascii() or not length.isdecimal() or len(length) > 8
+            or int(length) > REPLAY_DRAIN_BYTES or fields.get("Transfer-Encoding")
+            or "close" in {v.strip().casefold() for v in str(fields.get("Connection", "")).split(",")}):
+        _connection_observation("drain_skipped")
+        return False
+    expected = int(length)
+    started = time.monotonic()
+    token = _cleanup_deadline.set(started + REPLAY_DRAIN_SECONDS)
+    total = 0
+    _connection_observation("drain_attempts")
+    try:
+        chunks = (response.iter_raw() if httpx_backend else
+                  iter(lambda: response.read1(REPLAY_DRAIN_BYTES + 1, decode_content=False), b""))
+        for chunk in chunks:
+            total += len(chunk)
+            if total > expected or stop_event.is_set():
+                return False
+            _read_timeout()
+        if total != expected:
+            return False
+        _connection_observation("drain_completed")
+        return True
+    except Exception:
+        return False
+    finally:
+        _cleanup_deadline.reset(token)
+        _connection_observation("drain_bytes", total)
+        _connection_observation("drain_elapsed_ms", int((time.monotonic()-started)*1000))
 
 
 @dataclass(slots=True)
@@ -859,6 +932,7 @@ def _backend_attempted(url: str) -> None:
         if controls.before_request is not None:
             controls.before_request(url)
         controls.call_serial = next(_physical_call_serial)
+        controls.call_started = time.monotonic()
         controls.call_has_headers = False
         controls.call_connection_observed = False
         controls.response_fields = None
@@ -912,6 +986,7 @@ def _backend_received_headers(status: int) -> None:
     controls.call_has_headers = True
     controls.response_status = status
     fields = controls.response_fields or {}
+    _connection_observation('header_latency_ms', int((time.monotonic()-controls.call_started)*1000))
     _connection_observation('response_headers')
     _connection_observation('headers_' + str(status))
     if not controls.call_connection_observed:
@@ -973,7 +1048,7 @@ class _TimedNetworkStream:
         self.connection_use = connection_use or _ConnectionUse()
 
     def read(self, max_bytes, timeout=None):
-        remaining = replay_timeout()
+        remaining = _read_timeout()
         deadline_limited = remaining is not None and (timeout is None or remaining <= timeout)
         try:
             return self.stream.read(max_bytes, timeout=remaining if deadline_limited else timeout)
@@ -1006,8 +1081,15 @@ class _TimedNetworkBackend:
         if controls is not None:
             controls.dial_target = (host.decode('ascii', 'replace') if isinstance(host, bytes) else str(host), port)
         _connection_observation('tcp_connect_attempts')
-        stream = self.backend.connect_tcp(host, port, timeout=replay_timeout(timeout),
-                                          local_address=local_address, socket_options=socket_options)
+        started = time.monotonic()
+        try:
+            stream = self.backend.connect_tcp(host, port, timeout=replay_timeout(timeout),
+                                              local_address=local_address, socket_options=socket_options)
+        except BaseException:
+            _connection_observation('tcp_connect_failed_elapsed_ms', int((time.monotonic()-started)*1000))
+            raise
+        finally:
+            _connection_observation('tcp_connect_elapsed_ms', int((time.monotonic()-started)*1000))
         _connection_observation('tcp_connect_succeeded')
         return _TimedNetworkStream(stream)
 
@@ -1089,13 +1171,17 @@ class HttpxBackend:
                     redirect_validator is not None or _managed_redirects()
                 ):
                     destination = urllib.parse.urljoin(current_url, location)
-                    if redirect_validator is not None:
-                        redirect_validator(current_url, destination)
-                    response.close()
+                    try:
+                        if redirect_validator is not None:
+                            redirect_validator(current_url, destination)
+                    finally:
+                        _drain_replay_response(response, stop_event, httpx_backend=True)
+                        response.close()
                     _pace_redirect_hop(stop_event)
                     current_url = destination
                     continue
                 if response.status_code in {429, 503}:
+                    _drain_replay_response(response, stop_event, httpx_backend=True)
                     return TransportResponse(int(response.status_code),
                         _copy_headers(response.headers.items()), str(response.url), b"",
                         self.name, time.monotonic()-started)
@@ -1163,9 +1249,12 @@ class HttpxBackend:
                     raise IncompleteRepresentationError("redirect response has no Location header")
                 if location:
                     next_url = urllib.parse.urljoin(url, location)
-                    if redirect_validator:
-                        redirect_validator(url, next_url)
-                    response.close()  # release pool slot before following another hop
+                    try:
+                        if redirect_validator is not None:
+                            redirect_validator(url, next_url)
+                    finally:
+                        _drain_replay_response(response, stop_event, httpx_backend=True)
+                        response.close()
                     _pace_redirect_hop(stop_event)
                     return self.download(next_url, headers, destination, max_bytes, stop_event,
                         retain_partial=False, expected_digest="", redirect_validator=redirect_validator,
@@ -1176,6 +1265,7 @@ class HttpxBackend:
             # Error bodies need not be decoded before the 429/503 gate observes
             # their status. Do not turn a malformed error page into a cooldown.
             if int(response.status_code) in {429, 503}:
+                _drain_replay_response(response, stop_event, httpx_backend=True)
                 destination.unlink(missing_ok=True)
                 return TransportFileResponse(int(response.status_code), fields,
                     str(response.url), destination, 0, hashlib.sha256(b"").hexdigest(),
@@ -1228,7 +1318,7 @@ class _TimedSocketFile(io.RawIOBase):
         return True
 
     def readinto(self, buffer):
-        remaining = replay_timeout()
+        remaining = _read_timeout()
         deadline_limited = remaining is not None and (self.timeout is None or remaining <= self.timeout)
         self.socket.settimeout(remaining if deadline_limited else self.timeout)
         try:
@@ -1272,7 +1362,14 @@ def _timed_urllib3_pools(manager):
             if controls is not None:
                 controls.dial_target = (str(self.host), self.port)
             _connection_observation('tcp_connect_attempts')
-            sock = _base(self)
+            started = time.monotonic()
+            try:
+                sock = _base(self)
+            except BaseException:
+                _connection_observation('tcp_connect_failed_elapsed_ms', int((time.monotonic()-started)*1000))
+                raise
+            finally:
+                _connection_observation('tcp_connect_elapsed_ms', int((time.monotonic()-started)*1000))
             _connection_observation('tcp_connect_succeeded')
             self._scout_connection_use = _ConnectionUse()
             return sock
@@ -1394,10 +1491,12 @@ class Urllib3Backend:
                         redirect_validator(current_url, current_url)
                     raise IncompleteRepresentationError("redirect response has no Location header")
                 destination = urllib.parse.urljoin(current_url, location)
-                if redirect_validator is not None:
-                    redirect_validator(current_url, destination)
-                self._discard(response)
-                response = None
+                try:
+                    if redirect_validator is not None:
+                        redirect_validator(current_url, destination)
+                finally:
+                    self._discard(response, complete=_drain_replay_response(response, stop_event, httpx_backend=False))
+                    response = None
                 _pace_redirect_hop(stop_event)
                 current_url = destination
             else:
@@ -1408,8 +1507,7 @@ class Urllib3Backend:
             if int(response.status) in {429, 503}:
                 fields = _copy_headers(response.headers.items())
                 status = int(response.status)
-                response.close()  # never drain an arbitrarily slow error body
-                response.release_conn()
+                self._discard(response, complete=_drain_replay_response(response, stop_event, httpx_backend=False))
                 response = None
                 return TransportResponse(status, fields, current_url, b"",
                     self.name, time.monotonic()-started)
@@ -1481,10 +1579,12 @@ class Urllib3Backend:
                         redirect_validator(current_url, current_url)
                     raise IncompleteRepresentationError("redirect response has no Location header")
                 destination_url = urllib.parse.urljoin(current_url, location)
-                if redirect_validator:
-                    redirect_validator(current_url, destination_url)
-                self._discard(response)
-                response = None
+                try:
+                    if redirect_validator is not None:
+                        redirect_validator(current_url, destination_url)
+                finally:
+                    self._discard(response, complete=_drain_replay_response(response, stop_event, httpx_backend=False))
+                    response = None
                 _pace_redirect_hop(stop_event)
                 current_url = destination_url
                 expected_digest = ""  # source capture evidence does not identify a different replay
@@ -1496,8 +1596,7 @@ class Urllib3Backend:
             _check_full_range(int(response.status), fields)
             if int(response.status) in {429, 503}:
                 status = int(response.status)
-                response.close()  # do not wait through the error body
-                response.release_conn()
+                self._discard(response, complete=_drain_replay_response(response, stop_event, httpx_backend=False))
                 response = None
                 return TransportFileResponse(status, fields,
                     current_url, destination, 0, hashlib.sha256(b"").hexdigest(),
@@ -2334,6 +2433,8 @@ class ResilientTransport:
                 permit.route.header(permit, status)
 
         observations = getattr(self, 'connection_observations', None)
+        if observations is not None and attempt_number:
+            observations.note(turn.name, 'backend_fallbacks_started')
         controls = _BackendControls(pacer, permit_checker, on_headers, response_callback,
                                     capture_diagnostics=getattr(self, 'error_run', None) is not None,
                                     request_callback=self._count_request,
@@ -2380,6 +2481,22 @@ class ResilientTransport:
             with self.condition:
                 self.interrupted_by_pause = getattr(self, 'interrupted_by_pause', 0) + 1
             raise interrupted from error
+
+    def _refusal_notice(self, name, message):
+        if not self.callback:
+            return
+        now = time.monotonic()
+        with self.condition:
+            notices = getattr(self, '_refusal_notices', None)
+            if notices is None:
+                notices = self._refusal_notices = {}
+            previous, suppressed = notices.get(name, (-float('inf'), 0))
+            if now - previous < 30:
+                notices[name] = (previous, suppressed + 1)
+                return
+            notices[name] = (now, 0)
+        suffix = f" ({suppressed:,} similar notices suppressed; counts retained in diagnostics.)" if suppressed else ""
+        self.callback(message + suffix)
 
     def _note_failure(self, turn, url, exc, started, *, phase=None, expected_digest=''):
         controls = _backend_controls.get()

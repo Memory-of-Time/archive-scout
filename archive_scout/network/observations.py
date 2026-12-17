@@ -26,6 +26,9 @@ class BackendObservations:
         'curl_connection_reports', 'curl_connection_reports_unavailable',
         'headers_connection_close', 'headers_connection_keep_alive',
         'headers_keep_alive_present',
+        'drain_skipped', 'drain_attempts', 'drain_completed', 'drain_bytes', 'drain_elapsed_ms',
+        'tcp_connect_elapsed_ms', 'tcp_connect_failed_elapsed_ms', 'header_latency_ms',
+        'body_phase_ms', 'body_phase_samples', 'backend_fallbacks_started',
     })
     FAILURE_PHASES = frozenset({
         'connection_refused', 'connection_setup', 'connect_timeout', 'dns',
@@ -74,6 +77,10 @@ class BackendObservations:
             },
             'refusals_per_instrumented_connect_attempt': (
                 counts['failure_connection_refused'] / dials if dials else None),
+            'mean_tcp_connect_ms': counts['tcp_connect_elapsed_ms'] / dials if dials else None,
+            'mean_header_latency_ms': counts['header_latency_ms'] / counts['response_headers'] if counts['response_headers'] else None,
+            'mean_body_phase_ms': counts['body_phase_ms'] / counts['body_phase_samples'] if counts['body_phase_samples'] else None,
+            'mean_drain_ms': counts['drain_elapsed_ms'] / counts['drain_attempts'] if counts['drain_attempts'] else None,
             'reuse_fraction_of_observed_connection_uses': (
                 counts['reused_connection_uses'] / uses if uses else None),
         }
@@ -97,6 +104,7 @@ class BackendObservations:
                     'Instrumented library connect operations and observed pooled '
                     'connection uses; not wire sends or SYN counts. curl failed '
                     'dial counts are unknown. Header counts are not validated saves. '
+                    'Header latency includes connection, TLS and response wait; body phase includes local read/decode/write. '
                     'Recent event ratios can cross call/window boundaries and are '
                     'not failure probabilities.'),
             }

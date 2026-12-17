@@ -83,8 +83,40 @@ def title_from_html(raw: str) -> str:
     return clean_space(html.unescape(TAG_PATTERN.sub(" ", match.group(1))))[:500]
 
 
+class TextDecodingError(UnicodeError):
+    """Declared text is too damaged for trustworthy keyword evaluation."""
+
+
+def _text_codec(value: str) -> str | None:
+    try:
+        codec = codecs.lookup(value).name
+        # Historic GB2312/GBK declarations commonly serve GB18030 supersets.
+        return "gb18030" if codec in {"gb2312", "gbk"} else codec
+    except LookupError:
+        return None
+
+
+def _recover_text(data: bytes, encoding: str, *, preview: bool = False) -> str:
+    text = data.decode(encoding, errors="replace")
+    # Preserve isolated corruption as a separator rather than dropping it.
+    # A badly damaged declared multibyte body is not a successful scan.
+    replacements = text.count("\ufffd")
+    if not preview and replacements > 2:
+        # ASCII boilerplate must not conceal a badly damaged non-ASCII body.
+        high = sum(m.end()-m.start() for m in re.finditer(r"[^\x00-\x7f]+", text))
+        if replacements > max(2, len(text)//20) or replacements > max(2, (high-replacements)//4):
+            raise TextDecodingError(f"excessive replacement characters decoding {encoding}")
+    return text
+
+
 def decode_bytes(data: bytes, content_type: str = "", *, detect_missing_charset: bool = True) -> str:
-    """Decode text once, respecting BOM and declared legacy/wide encodings."""
+    """Choose one interpretation; preserve valid runs around isolated bad bytes.
+
+    BOMs are authoritative. Strict valid UTF-8 is strong byte evidence; a
+    damaged UTF-8 document is retained as UTF-8 when most non-ASCII bytes form
+    valid sequences. Explicit legacy encodings precede statistical guesses.
+    Never concatenate competing interpretations into searchable text.
+    """
     for bom, encoding in (
         (b"\xef\xbb\xbf", "utf-8-sig"),
         (b"\xff\xfe\x00\x00", "utf-32"),
@@ -93,43 +125,107 @@ def decode_bytes(data: bytes, content_type: str = "", *, detect_missing_charset:
         (b"\xfe\xff", "utf-16"),
     ):
         if data.startswith(bom):
-            return data.decode(encoding)
-    candidates: list[str] = []
-    match = CHARSET_PATTERN.search(content_type)
-    if match:
-        candidates.append(match.group(1))
+            try:
+                return data.decode(encoding)
+            except UnicodeError:
+                return _recover_text(data, encoding, preview=not detect_missing_charset)
+
+    declarations = []
     head = data[:4096].decode("ascii", "ignore")
-    match = CHARSET_PATTERN.search(head)
-    if match:
-        candidates.append(match.group(1))
-    xml = XML_ENCODING_PATTERN.search(head)
-    if xml:
-        candidates.append(xml.group(1))
-    candidates.append("utf-8")
+    for match in (CHARSET_PATTERN.search(content_type),
+                  CHARSET_PATTERN.search(head), XML_ENCODING_PATTERN.search(head)):
+        if match:
+            codec = _text_codec(match.group(1))
+            if codec and codec not in declarations:
+                declarations.append(codec)
     html_content = ("html" in content_type.casefold() or b"<html" in data[:1024].lower()
                     or b"<!doctype html" in data[:1024].lower())
     if html_content:
-        candidates = ["windows-1252" if value.casefold() in
-                      {"iso-8859-1", "latin-1", "latin1"} else value for value in candidates]
-    sample_start = 0
-    for encoding in dict.fromkeys(candidates):
+        declarations = ["cp1252" if codec == "iso8859-1" else codec for codec in declarations]
+
+    # Wide encodings can contain ASCII-looking NUL sequences, so honor an
+    # explicit wide declaration before checking UTF-8.
+    for codec in declarations:
+        if codec.startswith(("utf-16", "utf-32")):
+            try:
+                return data.decode(codec)
+            except UnicodeError:
+                return _recover_text(data, codec, preview=not detect_missing_charset)
+    for codec in declarations:
+        if codec.startswith("iso2022") or codec in {"hz", "utf-7"}:
+            try:
+                return data.decode(codec)
+            except UnicodeError:
+                return _recover_text(data, codec, preview=not detect_missing_charset)
+    try:
+        utf8 = data.decode("utf-8")
+        return utf8
+    except UnicodeDecodeError as exc:
+        # A long ASCII header can precede the first legacy-encoded characters.
+        sample_start = max(0, exc.start - 1024)
+
+    # surrogateescape is only a diagnostic intermediate; never pass surrogates
+    # to the parser/SQLite. Count valid high-byte characters and invalid bytes.
+    probe = data.decode("utf-8", errors="surrogateescape")
+    invalid = sum(m.end()-m.start() for m in re.finditer(r"[\udc80-\udcff]+", probe))
+    valid_high = sum(m.end()-m.start() for m in re.finditer(r"[^\x00-\x7f]+", probe)) - invalid
+    del probe
+    utf8_like = valid_high >= max(1, 2 * invalid) or (valid_high >= 1 and invalid == 1)
+    legacy = {"gb18030", "big5", "big5hkscs", "shift_jis", "euc_jp", "euc_kr"}
+    if "utf-8" not in declarations:
+        for codec in declarations:
+            if codec in legacy:
+                try:
+                    return data.decode(codec)
+                except UnicodeError:
+                    pass
+    if utf8_like:
+        return _recover_text(data, "utf-8", preview=not detect_missing_charset)
+
+    # A valid conflicting legacy declaration beats a UTF-8 label that is
+    # contradicted by the body. Otherwise preserve the declared UTF-8 runs.
+    for codec in declarations:
+        if codec == "utf-8":
+            continue
         try:
-            return data.decode(encoding)
-        except (LookupError, UnicodeError) as exc:
-            if encoding == "utf-8" and isinstance(exc, UnicodeDecodeError):
-                sample_start = max(0, exc.start - 1024)
+            return data.decode(codec)
+        except (UnicodeError, LookupError):
+            pass
+    if "utf-8" in declarations:
+        # Strong detector evidence can recover a genuinely mislabelled legacy page.
+        # With no useful detection, isolated damage is repaired or reported.
+        preferred = "utf-8"
+    else:
+        preferred = next((x for x in declarations if x in {"gb18030", "big5", "big5hkscs", "shift_jis", "euc_jp", "euc_kr"}), None)
+
     if detect_missing_charset:
         from chardet import detect
-
         guess = detect(data[sample_start:sample_start + 16384])
-        encoding = guess.get('encoding')
-        if encoding and guess['confidence'] >= 0.85:
-            if encoding.casefold() == 'gb2312':
-                encoding = 'gb18030'
+        codec = _text_codec(guess.get("encoding") or "")
+        if codec and guess.get("confidence", 0) >= 0.85:
+            # A single-byte statistical guess is not evidence against an
+            # explicit multibyte label, especially on mostly ASCII HTML.
+            if not preferred or codec in {"gb18030", "big5", "big5hkscs", "utf-8", "shift_jis", "euc_jp", "euc_kr"}:
+                try:
+                    return data.decode(codec)
+                except (UnicodeError, LookupError):
+                    if codec in legacy and not preferred:
+                        return _recover_text(data, codec)
+    if preferred:
+        return _recover_text(data, preferred, preview=not detect_missing_charset)
+    if detect_missing_charset and not declarations:
+        # Short undeclared GB/Big5 pages may be byte-valid in several encodings.
+        # With weak detection, silently choosing Latin-1 would create false
+        # zero-hit coverage. Check only a bounded sample for ambiguity, never
+        # search competing decoded texts or guess from the user's keywords.
+        sample = data[sample_start:sample_start + 16384]
+        for codec in ("gb18030", "big5"):
             try:
-                return data.decode(encoding)
-            except (LookupError, UnicodeError):
-                pass
+                alternative = codecs.getincrementaldecoder(codec)(errors="strict").decode(sample, final=False)
+            except UnicodeError:
+                continue
+            if sum(m.end()-m.start() for m in re.finditer(r"[\u3400-\u9fff]+", alternative)) >= 2:
+                raise TextDecodingError("undeclared ambiguous legacy Chinese encoding; charset evidence required")
     try:
         return data.decode("windows-1252")
     except UnicodeDecodeError:
@@ -177,9 +273,11 @@ def looks_textual_bytes(data: bytes, content_type: str = "") -> bool:
                 codec = "utf-16"
             else:
                 codec = "utf-8-sig"
-            decoder = codecs.getincrementaldecoder(codec)(errors="strict")
+            decoder = codecs.getincrementaldecoder(codec)(errors="replace")
             decoded = decoder.decode(data[:min(len(data), 16384)], final=False)
-            return sum(ord(ch) < 9 or 13 < ord(ch) < 32 for ch in decoded[:4096]) / max(1, len(decoded[:4096])) < 0.04
+            prefix = decoded[:4096]
+            return (sum(ord(ch) < 9 or 13 < ord(ch) < 32 for ch in prefix) / max(1, len(prefix)) < 0.04
+                    and prefix.count("\ufffd") <= max(2, len(prefix)//25))
         except (LookupError, UnicodeError):
             return False
     # UTF-16/32 without BOM is accepted only with an explicit supported charset.

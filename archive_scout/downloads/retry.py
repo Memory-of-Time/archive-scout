@@ -22,7 +22,7 @@ def retry_error_urls(
     scan_jobs: list[ScanJob] | None = None,
 ) -> None:
     _populate_download_scopes(database, config)
-    clauses = ["e.resolved=0", "e.ignored=0", explicit_error_predicate(config), "e.capture_id IS NOT NULL",
+    clauses = ["e.resolved=0", "e.ignored=0", explicit_error_predicate(config), "e.capture_id IS NOT NULL", "e.operation!='scan_repair'",
         """EXISTS(SELECT 1 FROM captures c WHERE c.id=e.capture_id AND EXISTS(
             SELECT 1 FROM targets t JOIN archive_scout_download_scopes s
             ON s.pattern=t.pattern AND s.signature=c.query_signature
@@ -52,8 +52,10 @@ def retry_error_urls(
     ) WITHOUT ROWID""")
     cursor = database.execute(
         """SELECT e.capture_id,MAX(e.document_id) AS document_id,
-            GROUP_CONCAT(DISTINCT e.operation) AS operations,MAX(d.path) AS path
-        FROM errors e LEFT JOIN documents d ON d.id=e.document_id
+            GROUP_CONCAT(DISTINCT e.operation) AS operations,MAX(d.path) AS path,
+            c.state AS capture_state
+        FROM errors e JOIN captures c ON c.id=e.capture_id
+        LEFT JOIN documents d ON d.id=e.document_id
         WHERE """ + " AND ".join(clauses) + " GROUP BY e.capture_id ORDER BY e.capture_id",
         params,
     )
@@ -71,16 +73,19 @@ def retry_error_urls(
             operations = {value for value in str(row["operations"] or "").split(",") if value}
             local = bool(document_id and path and path.exists() and operations
                          and operations.issubset({"scan", "parse"}))
-            classified.append((int(row["capture_id"]), document_id, int(local)))
+            # A processing failure may occur before any document row exists.
+            # Never send a validated, retained unscanned body back to acquisition.
+            pending_local = row["capture_state"] == "downloaded_unscanned" and bool(operations & {"scan", "parse"})
+            classified.append((int(row["capture_id"]), document_id, 2 if pending_local else int(local)))
         database.executemany("INSERT OR REPLACE INTO archive_scout_retry_work VALUES(?,?,?)", classified)
     jobs = scan_jobs or [ScanJob.create(scan_run_id, config.keyword_set_name, config.keywords)]
-    n_local = int(database.execute("SELECT COUNT(*) FROM archive_scout_retry_work WHERE local_only=1").fetchone()[0])
+    n_local = int(database.execute("SELECT COUNT(*) FROM archive_scout_retry_work WHERE local_only!=0").fetchone()[0])
     n_net = int(database.execute("SELECT COUNT(*) FROM archive_scout_retry_work WHERE local_only=0").fetchone()[0])
     if callback:
         callback(ProgressEvent("retry", f"Retrying {n_net:,} downloads and {n_local:,} local scans"))
     # Stable selection is in TEMP SQLite, independent of changing error states.
     # Each operation gets a bounded list, not O(project error count) RAM.
-    for local, batch_limit in ((1, 256), (0, 1000)):
+    for local, batch_limit in ((2, 256), (1, 256), (0, 1000)):
         last_id = 0
         while True:
             if stop_event.is_set():
@@ -92,8 +97,14 @@ def retry_error_urls(
             if not rows:
                 break
             last_id = int(rows[-1]["capture_id"])
-            ids = [int(row["document_id"] if local else row["capture_id"]) for row in rows]
-            if local:
+            ids = [int(row["document_id"] if local == 1 else row["capture_id"]) for row in rows]
+            if local == 2:
+                from ..scanning.pending import requeue_processing_failures, scan_pending_saved
+                requeue_processing_failures(database, ids)
+                for target in config.targets:
+                    scan_pending_saved(database, config.for_target(target), jobs, stop_event,
+                                       callback, workers=config.workers, reconcile_legacy=False, capture_ids=ids)
+            elif local == 1:
                 if len(jobs) == 1:
                     rescan_documents(database, jobs[0].scan_run_id, jobs[0].rules,
                                      stop_event, callback, ids, workers=config.workers)

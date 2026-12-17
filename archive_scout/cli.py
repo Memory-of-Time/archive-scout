@@ -26,7 +26,7 @@ EXIT_DEFERRED = 3
 EXIT_INCOMPLETE = 4
 EXIT_INTERRUPTED = 130
 FORMATS = ("text", "json", "jsonl")
-COMMANDS = {"run", "status", "search", "results", "errors", "ai-review", "research", "research-index", "init", "discover-urls"}
+COMMANDS = {"run", "status", "search", "results", "errors", "ai-review", "research", "research-index", "init", "discover-urls", "scan-repair"}
 
 
 def _json_default(value: object):
@@ -215,6 +215,14 @@ def build_parser() -> argparse.ArgumentParser:
     errors = sub.add_parser("errors", help="Read errors and site issues")
     _add_project(errors)
     errors.add_argument("--limit", type=int, default=1000)
+
+    repair = sub.add_parser("scan-repair", help="Repair historical keyword scans from local files only")
+    _add_project(repair)
+    action = repair.add_mutually_exclusive_group(required=True)
+    action.add_argument("--scan-run", type=int, help="Repair a previously evaluated historical scan")
+    action.add_argument("--retry-held", action="store_true", help="Requeue local processing failures")
+    action.add_argument("--list", action="store_true", help="List scan runs and repair checkpoints")
+    repair.add_argument("--restart", action="store_true", help="Explicitly restart a repair pass")
 
     ai = sub.add_parser("ai-review", help="Run AI relevance review for deterministic report matches")
     _add_project(ai)
@@ -416,6 +424,34 @@ def cli_main(argv: list[str] | None = None) -> int:
             return EXIT_OK
 
         config = _load(args.project)
+        if args.command == "scan-repair":
+            from contextlib import closing
+            from .database.lease import project_lease
+            from .database.connection import open_database, DATABASE_NAME
+            from .scanning.repair import repair_historical_run
+            from .scanning.pending import requeue_processing_failures
+            if args.list:
+                db = _readonly_database(config)
+                if db is None:
+                    raise ValueError("project database does not exist")
+                with closing(db):
+                    runs = []
+                    for row in db.execute("SELECT id,name,status,metadata_json FROM scan_runs ORDER BY id DESC"):
+                        runs.append({"id": row["id"], "name": row["name"], "status": row["status"],
+                                     "repair": json.loads(row["metadata_json"] or "{}").get("historical_keyword_repair")})
+                _output_collection(args.format, "scan_runs", runs)
+                return EXIT_OK
+            if not (config.output_dir / DATABASE_NAME).is_file():
+                raise ValueError("project database does not exist")
+            with project_lease(config.output_dir), closing(open_database(config.output_dir, lease_held=True)) as db:
+                if args.retry_held:
+                    data = {"status": "requeued", "count": requeue_processing_failures(db)}
+                else:
+                    data = repair_historical_run(db, args.scan_run, threading.Event(), restart=args.restart,
+                        callback=lambda state: print(f"Repair evaluated {state['examined']:,}", file=sys.stderr, flush=True)
+                        if state["examined"] % 1024 == 0 else None)
+            _print_json(data)
+            return EXIT_INCOMPLETE if data.get("unresolved") else EXIT_OK
         if args.command == "status":
             data = _status(config)
             _print_json(data) if args.format in {"json", "jsonl"} else print(json.dumps(data, indent=2, ensure_ascii=False, default=_json_default))

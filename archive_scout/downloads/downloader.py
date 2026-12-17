@@ -25,7 +25,7 @@ from ..database.scope import scope_membership_predicate
 from ..classification import classify_indexed_resource, classify_payload_kind
 from ..config import ProjectConfig
 from ..constants import REPLAY_URL
-from ..content import classify_replay_content, decode_bytes, is_text_candidate, looks_textual_bytes, parse_page, parse_text_representation
+from ..content import TextDecodingError, classify_replay_content, decode_bytes, is_text_candidate, looks_textual_bytes, parse_page, parse_text_representation
 from ..database.repositories import record_error, record_site_issue, resolve_errors, save_match, upsert_document
 from ..events import ProgressEvent, Stopped
 from ..filenames import url_filename
@@ -498,8 +498,8 @@ def fetch_parse_scan(row: sqlite3.Row, config: ProjectConfig, jobs: list[ScanJob
     if decision.resource_class not in {"text", "media_descriptor"}:
         check_indexed_body(row, response, data=data)
         raise NonTextResponse(decision.resource_class, decision.reason, content_type)
-    raw = decode_bytes(data if scan_now else data[:20000], content_type, detect_missing_charset=scan_now)
-    replay_problem = classify_replay_content(raw, response["final_url"])
+    preview_text = decode_bytes(data[:20000], content_type, detect_missing_charset=False)
+    replay_problem = classify_replay_content(preview_text, response["final_url"])
     if replay_problem:
         raise RuntimeError(replay_problem)
     check_indexed_body(row, response, data=data)
@@ -511,6 +511,11 @@ def fetch_parse_scan(row: sqlite3.Row, config: ProjectConfig, jobs: list[ScanJob
         "final_url": response["final_url"], "response_content_type": content_type})
     atomic_write_bytes(path, bytes(data))
     sync_directory(path.parent)
+    if scan_now:
+        try:
+            raw = decode_bytes(data, content_type)
+        except TextDecodingError:
+            scan_now = False  # committed raw body is scanned/held locally, never reacquired
     if not scan_now:
         return {"capture_id": int(row["id"]), "path": path,
                 "bytes_saved": len(data), "content_hash": hashlib.sha256(data).hexdigest(),
@@ -985,7 +990,9 @@ def download_archive(
     finished_lock = threading.Lock()
     worker_tasks_started = network_turns_started = 0
     cancelled_before_request = cancelled_after_request = 0
-    retry_backlog = RetryBacklogSampler(database)
+    retry_backlog = RetryBacklogSampler(database, active_scope=progressive and config.network.persistent_retries)
+    last_connection_notice = -float("inf")
+    suppressed_connection_notices = 0
 
     def observe_owner(name, seconds):
         timing = owner_timings[name]
@@ -1099,6 +1106,7 @@ def download_archive(
                     'cancelled_before_request': cancelled_before_request,
                     'cancelled_after_request': cancelled_after_request,
                     'retry_backlog': retry_backlog.snapshot(force=batch_phase != 'acquiring'),
+                    'connection_notices_suppressed_since_notice': suppressed_connection_notices,
                     'download_delay_seconds': config.download_delay,
                     'queued_running_tasks': len(futures),
                     'running_tasks': sum(f.running() for f in futures),
@@ -1636,7 +1644,16 @@ def download_archive(
                                 )
                         diagnostics.failure(row, category, exc)
                         if callback and should_surface_site_issue(category):
-                            callback(ProgressEvent("site_issue", issue_message))
+                            if category != 'connection':
+                                callback(ProgressEvent("site_issue", issue_message))
+                            elif time.monotonic() - last_connection_notice >= 30:
+                                suffix = (f" ({suppressed_connection_notices:,} similar notices suppressed; "
+                                          "exact errors retained.)") if suppressed_connection_notices else ""
+                                callback(ProgressEvent("site_issue", issue_message + suffix))
+                                last_connection_notice = time.monotonic()
+                                suppressed_connection_notices = 0
+                            else:
+                                suppressed_connection_notices += 1
                         if retained_after_failure is not None:
                             scanner_wakeup.set()
                     completed += 1

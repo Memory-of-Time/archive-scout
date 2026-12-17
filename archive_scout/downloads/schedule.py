@@ -270,8 +270,9 @@ class RetryBacklogSampler:
     prefix yields an explicit lower bound instead of an unbounded COUNT scan.
     """
 
-    def __init__(self, database, *, limit=4096, interval=30.0):
+    def __init__(self, database, *, limit=4096, interval=30.0, active_scope=False):
         self.database = database
+        self.active_scope = active_scope
         self.limit = max(1, min(65536, int(limit)))
         self.interval = max(1.0, float(interval))
         self._sampled_at = None
@@ -306,4 +307,19 @@ class RetryBacklogSampler:
             'oldest_due_age_seconds': max(0.0, now-oldest) if oldest is not None and oldest <= now else None,
             'sample_age_seconds': 0.0,
         }
+        if self.active_scope:
+            # LIMIT bounds the candidate scan even if millions of old/stale
+            # schedules are outside the current download selection.
+            eligible = self.database.execute("""SELECT p.next_eligible_at
+                FROM (SELECT capture_id,next_eligible_at FROM text_retry_schedule
+                    INDEXED BY text_retry_due_idx ORDER BY next_eligible_at,capture_id LIMIT ?) p
+                CROSS JOIN captures c ON c.id=p.capture_id
+                WHERE p.next_eligible_at<=? AND c.state='error'
+                AND NOT EXISTS(SELECT 1 FROM archive_scout_download_queue q WHERE q.id=c.id)
+                AND """ + _ACTIVE_RETRY + " ORDER BY p.next_eligible_at",
+                (self.limit, now)).fetchall()
+            self._snapshot['active_scope_due_in_project_prefix'] = len(eligible)
+            self._snapshot['active_scope_due_count_exact'] = due_exact
+            self._snapshot['active_scope_sample_oldest_due_age_seconds'] = (
+                max(0.0, now-float(eligible[0][0])) if eligible else None)
         return dict(self._snapshot)
