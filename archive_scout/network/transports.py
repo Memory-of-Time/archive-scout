@@ -858,10 +858,37 @@ REPLAY_DRAIN_SECONDS = 0.20
 _cleanup_deadline: ContextVar[float | None] = ContextVar("cleanup_deadline", default=None)
 
 
+@dataclass(slots=True)
+class _CleanupBudget:
+    stop_event: threading.Event
+    remaining: int = REPLAY_DRAIN_BYTES
+
+
+_cleanup_budget: ContextVar[_CleanupBudget | None] = ContextVar("cleanup_budget", default=None)
+
+
+def _cleanup_read_limit(size):
+    budget = _cleanup_budget.get()
+    if budget is not None:
+        if budget.stop_event.is_set() or budget.remaining <= 0:
+            raise TimeoutError("bounded response cleanup cancelled or exhausted")
+        return min(size, budget.remaining)
+    return size
+
+
+def _cleanup_read_observed(count):
+    budget = _cleanup_budget.get()
+    if budget is not None:
+        budget.remaining -= count
+
+
 def _read_timeout():
     remaining = replay_timeout()
     end = _cleanup_deadline.get()
     if end is not None:
+        cleanup = _cleanup_budget.get()
+        if cleanup is not None and cleanup.stop_event.is_set():
+            raise TimeoutError("bounded response cleanup cancelled")
         budget = end - time.monotonic()
         if budget <= 0:
             raise TimeoutError("bounded response cleanup expired")
@@ -870,37 +897,55 @@ def _read_timeout():
 
 
 def _drain_replay_response(response, stop_event, *, httpx_backend):
-    """Try to consume only small, known-length raw bodies; never mask status."""
+    """Bounded raw drain, including small chunked 429/503 control bodies.
+
+    The header callback applies controls first. The deadline is enforced
+    at every underlying read, including chunk framing and trickling data,
+    rather than restarted for each chunk. Ineligible/incomplete bodies close.
+    """
     if (replay_turn.get() is None or stop_event.is_set()
             or os.environ.get("ARCHIVE_SCOUT_DRAIN_REPLAY", "1") == "0"):
         return False
     fields = response.headers
     length = str(fields.get("Content-Length", ""))
-    if (not length.isascii() or not length.isdecimal() or len(length) > 8
-            or int(length) > REPLAY_DRAIN_BYTES or fields.get("Transfer-Encoding")
+    encoding = str(fields.get("Transfer-Encoding", "")).strip().casefold()
+    status = getattr(response, "status_code", getattr(response, "status", None))
+    chunked = (not length and encoding == "chunked" and status in {429, 503}
+               and os.environ.get("ARCHIVE_SCOUT_DRAIN_CHUNKED", "1") != "0")
+    if (not chunked and (not length.isascii() or not length.isdecimal() or len(length) > 8
+            or int(length) > REPLAY_DRAIN_BYTES or encoding)
             or "close" in {v.strip().casefold() for v in str(fields.get("Connection", "")).split(",")}):
         _connection_observation("drain_skipped")
         return False
-    expected = int(length)
+    expected = None if chunked else int(length)
+    if chunked:
+        _connection_observation("drain_chunked_attempts")
     started = time.monotonic()
     token = _cleanup_deadline.set(started + REPLAY_DRAIN_SECONDS)
+    budget_token = _cleanup_budget.set(_CleanupBudget(stop_event))
     total = 0
     _connection_observation("drain_attempts")
     try:
+        # Socket reads also have a raw-byte budget (including chunk framing).
+        # A library may already have buffered bytes while reading headers;
+        # count every yielded body byte and never retain the body here.
         chunks = (response.iter_raw() if httpx_backend else
-                  iter(lambda: response.read1(REPLAY_DRAIN_BYTES + 1, decode_content=False), b""))
+                  iter(lambda: response.read1(max(1, REPLAY_DRAIN_BYTES-total+1),
+                                              decode_content=False), b""))
         for chunk in chunks:
             total += len(chunk)
-            if total > expected or stop_event.is_set():
+            if total > (REPLAY_DRAIN_BYTES if expected is None else expected) or stop_event.is_set():
                 return False
             _read_timeout()
-        if total != expected:
+        _read_timeout()
+        if expected is not None and total != expected:
             return False
         _connection_observation("drain_completed")
         return True
     except Exception:
         return False
     finally:
+        _cleanup_budget.reset(budget_token)
         _cleanup_deadline.reset(token)
         _connection_observation("drain_bytes", total)
         _connection_observation("drain_elapsed_ms", int((time.monotonic()-started)*1000))
@@ -1051,7 +1096,10 @@ class _TimedNetworkStream:
         remaining = _read_timeout()
         deadline_limited = remaining is not None and (timeout is None or remaining <= timeout)
         try:
-            return self.stream.read(max_bytes, timeout=remaining if deadline_limited else timeout)
+            data = self.stream.read(_cleanup_read_limit(max_bytes),
+                                    timeout=remaining if deadline_limited else timeout)
+            _cleanup_read_observed(len(data))
+            return data
         except HttpcoreReadTimeout as exc:
             if deadline_limited:
                 raise ReplayTurnExpired("text replay exceeded its active deadline; capture remains retryable") from exc
@@ -1322,7 +1370,11 @@ class _TimedSocketFile(io.RawIOBase):
         deadline_limited = remaining is not None and (self.timeout is None or remaining <= self.timeout)
         self.socket.settimeout(remaining if deadline_limited else self.timeout)
         try:
-            return self.raw.readinto(buffer)
+            if _cleanup_budget.get() is not None:
+                buffer = memoryview(buffer)[:_cleanup_read_limit(len(buffer))]
+            count = self.raw.readinto(buffer)
+            _cleanup_read_observed(count or 0)
+            return count
         except TimeoutError as exc:
             if deadline_limited:
                 raise ReplayTurnExpired("text replay exceeded its active deadline; capture remains retryable") from exc
@@ -2164,6 +2216,10 @@ class ResilientTransport:
                 "preferred_backend": self.last_success,
                 "recovery_interval_seconds": self.BACKEND_RECOVERY_SECONDS,
                 "connection_failure_streaks": dict(getattr(self, "connection_failure_streaks", {})),
+                "refusal_notices_suppressed_total": getattr(self, "_refusal_suppressed_total", 0),
+                "refusal_notices_suppressed_pending": {
+                    name: value[1] for name, value in getattr(self, "_refusal_notices", {}).items()
+                },
                 "replay_recovery_incidents": getattr(self, "replay_recovery_incidents", 0),
                 "replay_confirmations_remaining": getattr(self, "replay_confirmations_remaining", 0),
                 "replay_probe_delay_seconds": round(max(0.0,
@@ -2493,6 +2549,7 @@ class ResilientTransport:
             previous, suppressed = notices.get(name, (-float('inf'), 0))
             if now - previous < 30:
                 notices[name] = (previous, suppressed + 1)
+                self._refusal_suppressed_total = getattr(self, "_refusal_suppressed_total", 0)+1
                 return
             notices[name] = (now, 0)
         suffix = f" ({suppressed:,} similar notices suppressed; counts retained in diagnostics.)" if suppressed else ""
@@ -2657,7 +2714,7 @@ class ResilientTransport:
             self._backend_result(turn, None if route_setup_failure or had_headers or pool_timeout or (is_transport_read_timeout(last_error)
                 and not getattr(last_error, "response_started", False)) else not is_transport_connection_failure(last_error))
             if is_transport_connection_refused(last_error) and self.callback:
-                self.callback(f"Network backend {name} was refused during connection setup; request requeued for recovery…")
+                self._refusal_notice(name, f"Network backend {name} was refused during connection setup; request requeued for recovery…")
             if (pool_timeout or getattr(last_error, "response_started", False)
                     or isinstance(last_error, IncompleteRepresentationError)
                     or is_transport_connection_refused(last_error) or route_setup_failure):
@@ -2796,7 +2853,7 @@ class ResilientTransport:
                                      and not getattr(last_error, "response_started", False))
                                  else not is_transport_connection_failure(last_error))
             if is_transport_connection_refused(last_error) and self.callback:
-                self.callback(f"Network backend {name} was refused during connection setup; capture requeued for recovery…")
+                self._refusal_notice(name, f"Network backend {name} was refused during connection setup; capture requeued for recovery…")
             if (partial_ready or pool_timeout or getattr(last_error, "response_started", False)
                     or isinstance(last_error, IncompleteRepresentationError)
                     or is_transport_connection_refused(last_error) or route_setup_failure):

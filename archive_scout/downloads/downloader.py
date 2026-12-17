@@ -639,6 +639,9 @@ def fetch_retain_streamed(row: sqlite3.Row, config: ProjectConfig, client: HttpC
             if not retry_variant:
                 check_indexed_body(row, response, path=stage,
                                    representation_proof=layer_proof, request_url=url)
+            note_recovery = getattr(client, "note_validated_replay", None)
+            if callable(note_recovery):
+                note_recovery(response)
             raise NonTextResponse(decision.resource_class, decision.reason, content_type)
         # A recognizable archive error shell is not a saved original document.
         try:
@@ -658,6 +661,9 @@ def fetch_retain_streamed(row: sqlite3.Row, config: ProjectConfig, client: HttpC
         if not retry_variant:
             check_indexed_body(row, response, path=stage,
                                representation_proof=layer_proof, request_url=url)
+        note_recovery = getattr(client, "note_validated_replay", None)
+        if callable(note_recovery):
+            note_recovery(response)
         publish_started = time.monotonic()
         file_stage = "open_for_sync"
         with stage.open("rb+") as stream:
@@ -907,6 +913,14 @@ def download_archive(
                 message = f"{reason}. Retry {attempt}/{total_attempts} in {wait_seconds:.1f}s…"
             notice(stage, message)
 
+    def on_network_notice(message):
+        # Refusal notices are already coalesced by backend in the transport.
+        # Do not suppress them again by a generic network-stage key.
+        if callback and "was refused during connection setup" in message:
+            callback(ProgressEvent("network", message))
+        else:
+            notice("network", message, key=("network", message))
+
     from .session import acquisition_client
     # Settings may change between explicit operations, never between retries
     # within one operation. The full transport key prevents incompatible reuse.
@@ -932,7 +946,7 @@ def download_archive(
         coordinated_connection_recovery=config.network.coordinated_connection_recovery,
         connection_failure_threshold=config.network.connection_failure_pause_threshold,
         connection_retry_seconds=config.network.connection_retry_seconds,
-        network_callback=(lambda message: notice("network", message) if callback else None),
+        network_callback=on_network_notice if callback else None,
         response_callback=diagnostics.response,
     ))
     client.response_callback = diagnostics.response

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import random  # retained for historical mock compatibility; no adaptive jitter applied
 import threading
 import time
@@ -12,7 +13,7 @@ _store_path = None
 _shared_rate_states: dict[str, tuple[threading.Condition, list[float]]] = {}
 _shared_host_gates: dict[str, "SharedHostGate"] = {}
 
-from .cooldown import CooldownStore
+from .cooldown import BARE_503_REASON, CooldownStore
 from ..events import Stopped
 from ..network.replay_turn import replay_timeout
 
@@ -89,6 +90,14 @@ class SharedHostGate:
     thundering herd and a cascade of per-URL 429 errors.
     """
 
+    # No deadline is shortened. Require sustained, mostly clean, *validated*
+    # current-generation replay responses, with a small absolute failure cap.
+    DECAY_SUCCESSES = 60
+    DECAY_MIN_SECONDS = 45.0
+    DECAY_WINDOW_SECONDS = 120.0
+    DECAY_MAX_503_SHARE = 0.10
+    DECAY_MAX_503 = 2
+
     def __init__(
         self,
         base_pause: float = 5.0,
@@ -121,7 +130,16 @@ class SharedHostGate:
         self._unpersisted_reason = ""
         self._persistence_failures = 0
         self._persistence_error_type = ""
+        self._decay_started = None
+        self._decay_successes = 0
+        self._decay_503s = 0
+        self.level_decays = 0
+        self._decay_write_failures = 0
         self._refresh()
+
+    def _reset_decay_evidence(self):
+        self._decay_started = None
+        self._decay_successes = self._decay_503s = 0
 
     def _refresh(self):
         """Import a changed host deadline without moving a running monotonic timer."""
@@ -133,22 +151,27 @@ class SharedHostGate:
         old = self._saved
         self._saved = state
         until, level, lease, reason, recovered = state
+        self._reset_decay_evidence()
+        self.incidents = level
         if until:
             self.generation += 1
             self._lease = 0
             self.probe_inflight = False
             self.probe_required = True
             self.reason = reason
-            self.incidents = level
             self.blocked_until = time.monotonic() + max(0, max(until, lease) - time.time())
-        elif old and old[0]:
-            self.generation += 1
-            self.probe_inflight = self.probe_required = False
-            self._lease = 0
-            self.reason = ""
-            self.blocked_until = 0
-        if recovered and time.time() - recovered < 60:
-            self._ramp = 1
+        else:
+            # A level-only CAS from another owner must not invalidate permits
+            # or restart its ramp. A new recovery epoch must fence old turns,
+            # even if this process missed the intervening closed row.
+            if old and (old[0] or old[4] != recovered):
+                self.generation += 1
+                self.probe_inflight = self.probe_required = False
+                self._lease = 0
+                self.reason = ""
+                self.blocked_until = 0
+            if recovered and (old is None or old[4] != recovered):
+                self._ramp = 1 if time.time() - recovered < 60 else None
         if self._unpersisted_until:
             # A stale/cleared journal cannot erase a real control whose write
             # failed. Only this process knows that observation. Preserve its
@@ -180,16 +203,82 @@ class SharedHostGate:
         self.pause_for_rate_limit(retry_after=pause_seconds, reason="host connection failure")
         return True
 
-    def note_service_response(self, permit: HostPermit, status: int) -> None:
+    def note_response_headers(self, permit: HostPermit, status: int) -> None:
+        """Preserve the existing bare-503 cluster reset, not ramp credit."""
         if not 200 <= status < 300:
             return
         with self.condition:
             if permit.generation == self.generation:
                 self.replay_unavailable.clear()
-                if self._ramp is not None and not permit.probe:
-                    self._ramp += 1
-                    if self._ramp >= 100:
-                        self._ramp = None
+
+    def _decay_eligible(self):
+        return (self.store is not None and self._saved is not None
+                and self._saved[0] == self._saved[2] == 0
+                and self._saved[1] > 0 and self._saved[3] == BARE_503_REASON
+                and self._saved[4] > 0 and not self.probe_required
+                and not self.probe_inflight and not self._unpersisted_until
+                and self.blocked_until <= time.monotonic()
+                and os.environ.get("ARCHIVE_SCOUT_503_DECAY", "1") != "0")
+
+    def _record_decay_evidence(self, success):
+        """Fixed, bounded evidence window; caller owns condition lock."""
+        if not self._decay_eligible():
+            self._reset_decay_evidence()
+            return
+        now = time.monotonic()
+        if self._decay_started is None or now-self._decay_started > self.DECAY_WINDOW_SECONDS:
+            self._reset_decay_evidence()
+            self._decay_started = now
+        if success:
+            self._decay_successes = min(self._decay_successes + 1, 1000)
+        else:
+            self._decay_503s = min(self._decay_503s + 1, self.DECAY_MAX_503 + 1)
+        if (not success or self._decay_successes < self.DECAY_SUCCESSES
+                or now-self._decay_started < self.DECAY_MIN_SECONDS
+                or self._decay_503s > self.DECAY_MAX_503
+                or self._decay_503s > self.DECAY_MAX_503_SHARE *
+                    (self._decay_successes + self._decay_503s)):
+            return
+        expected = self._saved
+        self._reset_decay_evidence()
+        try:
+            if self.store.decay(expected):
+                # Adopt exactly our successful CAS, never a later row read.
+                # A competing control is imported at the next admission.
+                self._saved = (0, expected[1]-1, 0, expected[3], expected[4])
+                self.incidents = expected[1]-1
+                self.level_decays += 1
+        except Exception:
+            # A failed optional optimization cannot erase a restriction or
+            # turn a valid replay into a failed capture.
+            self._decay_write_failures += 1
+
+    def note_service_response(self, permit: HostPermit, status: int) -> None:
+        """One qualified logical replay outcome, never raw redirect headers.
+
+        The caller qualifies and deduplicates completed 2xx or attributable
+        capture-specific 404 outcomes. Only verified 2xx earn decay evidence;
+        404 contributes to responsiveness/ramp, never to saved captures.
+        """
+        if permit.probe or not (200 <= status < 300 or status == 404):
+            return
+        with self.condition:
+            if self._ramp is None and not self._decay_eligible():
+                return
+            try:
+                self._refresh()
+            except Exception:
+                self._reset_decay_evidence()
+                return
+            if (permit.generation != self.generation or self.probe_required
+                    or self.probe_inflight or self.blocked_until > time.monotonic()):
+                return
+            if self._ramp is not None:
+                self._ramp += 1
+                if self._ramp >= 100:
+                    self._ramp = None
+            if 200 <= status < 300:
+                self._record_decay_evidence(True)
 
     def replay_service_unavailable(self, permit: HostPermit, url: str) -> float:
         """Escalate clustered bare 503s only when distinct captures fail together."""
@@ -197,13 +286,15 @@ class SharedHostGate:
         with self.condition:
             if permit.generation != self.generation:
                 return 0.0
+            if not permit.probe:
+                self._record_decay_evidence(False)
             self.replay_unavailable = {key: seen for key, seen in self.replay_unavailable.items()
                                        if now - seen <= 10.0}
             self.replay_unavailable[url] = now
             if not permit.probe and len(self.replay_unavailable) < 3:
                 return 0.0
             self.replay_unavailable.clear()
-            return self.pause_for_rate_limit(reason="HTTP 503 across replay requests")
+            return self.pause_for_rate_limit(reason=BARE_503_REASON)
 
     def snapshot(self) -> dict[str, object]:
         """Include the latest shared cooldown in stall diagnostics."""
@@ -211,6 +302,10 @@ class SharedHostGate:
             self._refresh()
             return {"waiting_workers": self.waiting_workers,
                     "throttle_level": self.incidents,
+                    "throttle_level_decays": self.level_decays,
+                    "cooldown_decay_write_failures": self._decay_write_failures,
+                    "cooldown_decay_successes": self._decay_successes,
+                    "cooldown_decay_bare_503s": self._decay_503s,
                     "recovery_successes": self._ramp,
                     "recovery_probe": self.probe_inflight,
                     "probe_required": self.probe_required,
@@ -354,6 +449,7 @@ class SharedHostGate:
                     self.probe_inflight = False
                     self._lease = 0
                     self.generation += 1
+                    self._reset_decay_evidence()
                     self._persistence_failures += 1
                     self._persistence_error_type = type(exc).__name__
                     self.condition.notify_all()
@@ -378,6 +474,7 @@ class SharedHostGate:
             self.probe_required = True
             self.probe_inflight = False
             self.generation += 1
+            self._reset_decay_evidence()
             self.condition.notify_all()
             return max(0.0, self.blocked_until - now)
 

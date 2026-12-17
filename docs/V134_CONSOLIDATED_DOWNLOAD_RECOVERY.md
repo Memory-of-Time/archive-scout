@@ -1,0 +1,19 @@
+# v1.3.4 consolidated replay recovery candidate
+
+This is a targeted candidate based on ad644c3412657e32e91942ddf2aedfa878d98137. It does not change indexing, physical pacing, worker counts, validation, scanner retry bounds, media routing, project schema or acquisition progression display. No periodic acquisition summaries are added.
+
+## Recovery policy
+
+The existing bare-503 trip rule (three distinct replay URLs in 10 seconds, or a failed probe), explicit 429/Retry-After deadline, one durable probe lease and pause bounds remain unchanged. Only the *next* inferred bare-503 fallback pause can be influenced by evidence. A wholly bare-503 escalation level may fall one step after 60 validated 2xx logical replays spanning at least 45 seconds in a 120-second window, with at most two bare 503 responses and at most 10% bare 503 among this evidence. Evidence is reset on a new durable row/level or expired window; no per-capture registry or per-response write is added. Unknown/legacy or non-bare escalation history is ineligible until normal decay/reset. The existing cooldown table's reason retains incident lineage after recovery; no database columns or project migration. Open gate UI reason remains empty. Active controls remain mandatory even with rollback or an older version. CAS fences expected recovered timestamp, level and reason, with no lease or active deadline.
+
+Recovery ramp counts once per logical replay, only after payload validation or a policy-classified 404 attributable to the Wayback replay application (application server marker or missing-archive runtime evidence, actual replay endpoint and no Retry-After). Redirect-only responses, archive error shells, invalid/partial bodies, 5xx, ambiguous 404 and stale/probe outcomes cannot accelerate the ordinary ramp. 404 is not a saved body and does not count toward 503 decay. Existing header-level 2xx cluster reset remains unchanged. Ramp and decay are unrelated to saved or settled progress metrics.
+
+## Control response reuse and output
+
+Known small Content-Length raw bodies and eligible chunked 429/503 raw bodies may be consumed without decoding. Existing 16 KiB/0.2 s deadline is enforced at each low-level read, with a wire-read budget during cleanup, total yielded-body size check, cancellation, and malformed/oversized/connection-close rejection. Bytes already buffered during header retrieval are not under the cleanup read budget; an oversized yielded body is rejected instead of reused with unread data. No unbounded decompression. Controls are applied at headers before cleanup. Refusal notices coalesce per backend; raw diagnostics and exact counters remain. No periodic acquisition text summaries.
+
+## Rollback and rollout
+
+Stop gracefully and preserve the project and user cooldown journal. Use the same settings and comparable capture mix. For a conservative candidate arm, set `ARCHIVE_SCOUT_503_DECAY=0` to disable evidence-based decay, `ARCHIVE_SCOUT_DRAIN_CHUNKED=0` to disable chunked cleanup, or `ARCHIVE_SCOUT_DRAIN_REPLAY=0` to disable all optional cleanup; restart the application so the environment is inherited. No flag clears an existing deadline or reverses a previously completed level reduction. Full rollback uses the pinned previous build, without deleting the project or cooldown database. The ramp correctness repair is not controlled by the decay flag.
+
+**Candidate only, not live-service certified.** Run native Python 3.11 CI, actual HTTPX and urllib3 socket fixtures, frozen Windows/macOS GUI and CLI smoke, then owner-approved sequential 24–72h soak. Compare actual saves/sec, settled/sec, control counts per hour and request, pause share, dials, CPU/RSS, scan backlog and evidence integrity; use explicit stop criteria for increased 429, 503 pressure, persistence/evidence failure and resource limits. Do not increase worker count or change request spacing as part of this candidate.

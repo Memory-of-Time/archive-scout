@@ -6,6 +6,10 @@ import sqlite3
 from pathlib import Path
 
 
+BARE_503_REASON = "HTTP 503 across replay requests"
+_MIXED_503_REASON = BARE_503_REASON + " (non-bare escalation history)"
+
+
 class CooldownStore:
     """Accessed under the host gate lock. SQLite serializes competing processes."""
 
@@ -30,9 +34,16 @@ class CooldownStore:
     def pause(self, now, retry_after, reason, base, maximum):
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            until, level, _, _, recovered = self.read()
+            until, level, _, previous_reason, recovered = self.read()
             if recovered and now - recovered >= 300:
                 level = 0
+            # Retain the incident lineage in the existing reason field, even
+            # after reopening. An old/unknown level or a hard control must
+            # never become eligible for bare-503-only decay merely because
+            # a subsequent bare response arrives.
+            if reason == BARE_503_REASON and (retry_after or
+                    (level and previous_reason != BARE_503_REASON)):
+                reason = _MIXED_503_REASON
             # Responses already in flight belong to the same incident.
             if now >= until:
                 level = min(12, level + 1)
@@ -52,10 +63,25 @@ class CooldownStore:
 
     def finish(self, lease, recovered, now):
         if recovered:
-            self.db.execute("""UPDATE cooldown SET until_utc=0,lease_utc=0,reason='',recovered_utc=?
+            self.db.execute("""UPDATE cooldown SET until_utc=0,lease_utc=0,recovered_utc=?
                 WHERE id=1 AND lease_utc=?""", (now, lease))
         else:
             self.db.execute("UPDATE cooldown SET lease_utc=0 WHERE id=1 AND lease_utc=?", (lease,))
+
+    def decay(self, expected):
+        """CAS one level of a recovered, wholly bare-503 incident.
+
+        The expected recovery epoch and level fence concurrent windows, new
+        incidents and lease holders. Old clients can read/write this schema;
+        an old client clearing the reason simply disables this optimization.
+        No active deadline, lease or recovery timestamp is changed.
+        """
+        until, level, lease, reason, recovered = expected
+        if until or lease or level <= 0 or reason != BARE_503_REASON or not recovered:
+            return False
+        return bool(self.db.execute("""UPDATE cooldown SET level=level-1 WHERE id=1
+            AND until_utc=0 AND lease_utc=0 AND level=? AND reason=? AND recovered_utc=?""",
+            (level, reason, recovered)).rowcount)
 
     def close(self):
         self.db.close()

@@ -121,6 +121,29 @@ def _permanent_http_rejection(status, url, headers, preview=b""):
     return PermanentRequestError(f"HTTP {status}: {url}{suffix}", status=status, category=category)
 
 
+def _recovery_replay_endpoint(url):
+    """Only an actual Wayback replay, never an external redirect target."""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        return (parsed.scheme == 'https' and parsed.hostname == 'web.archive.org'
+                and parsed.port in (None, 443) and parsed.username is None
+                and bool(re.match(r'^/web/\d{14}[a-z_]*/https?://', parsed.path, re.I)))
+    except (ValueError, TypeError):
+        return False
+
+
+def _qualified_missing_replay(response, rejection):
+    # The ordinary HTTP classifier remains unchanged. For recovery credit
+    # require additional evidence that this 404 came from the replay service,
+    # not an ambiguous proxy/frontend 404 or a Retry-After response.
+    fields = {str(k).casefold(): str(v) for k, v in response.headers.items()}
+    return (rejection.status == 404 and rejection.category == 'missing_capture'
+            and _recovery_replay_endpoint(response.final_url)
+            and 'retry-after' not in fields
+            and bool(fields.get('x-app-server') or
+                'not archived' in fields.get('x-archive-wayback-runtime-error', '').casefold()))
+
+
 class RateLimitDeferred(TransientRequestError):
     """Raised only after an optional server-directed wait budget is exhausted."""
 
@@ -304,12 +327,26 @@ class HttpClient:
 
     def _received_headers(self, permit, status):
         if replay_turn.get() is not None and isinstance(self.host_gate, SharedHostGate):
-            self.host_gate.note_service_response(permit, status)
+            self.host_gate.note_response_headers(permit, status)
         if status in {429, 503} or 300 <= status < 400:
             return
         self.host_gate.finish_request(permit, recovered=True)
         if self.coordinated_connection_recovery:
             self.host_gate.connection_success()
+
+    def _credit_replay_recovery(self, turn, permit, status):
+        if (turn is not None and isinstance(self.host_gate, SharedHostGate)
+                and permit is not None and not turn.recovery_credited):
+            turn.recovery_credited = True
+            self.host_gate.note_service_response(permit, status)
+
+    def note_validated_replay(self, response):
+        """After exact replay/body validation, not headers or DB save count."""
+        turn = replay_turn.get()
+        if turn is not None and _recovery_replay_endpoint(response.get('final_url', '')):
+            status = int(response['status'])
+            if 200 <= status < 300:
+                self._credit_replay_recovery(turn, turn.recovery_permit, status)
 
     def _received_control_headers(self, permit, status, fields, observed, *, url, download=False):
         """Apply a real service restriction at headers, before reading its body.
@@ -611,7 +648,7 @@ class HttpClient:
                 retry_after_header = response.headers.get("retry-after") or response.headers.get("Retry-After")
                 retry_after = parse_retry_after(retry_after_header)
                 if turn is not None and isinstance(self.host_gate, SharedHostGate) and not isinstance(self.transport, ResilientTransport):
-                    self.host_gate.note_service_response(permit, status)
+                    self.host_gate.note_response_headers(permit, status)
                 wait_seconds = 0.0
                 if header_control.get('status') == status:
                     wait_seconds = self._remaining_control_pause(header_control) if header_control['wait_seconds'] > 0 else 0.0
@@ -648,7 +685,10 @@ class HttpClient:
                 if status >= 400:
                     self._discard_untracked_partial(destination)
                     if status not in RETRYABLE_STATUS:
-                        raise _permanent_http_rejection(status, url, response.headers, response.preview)
+                        rejection = _permanent_http_rejection(status, url, response.headers, response.preview)
+                        if turn is not None and _qualified_missing_replay(response, rejection):
+                            self._credit_replay_recovery(turn, permit, status)
+                        raise rejection
                     generic_attempt += 1
                     if generic_attempt >= self.retries:
                         raise TransientRequestError(
@@ -658,6 +698,10 @@ class HttpClient:
                     self.retry_wait(generic_attempt - 1, f"HTTP {status}", retry_after)
                     continue
 
+                if turn is not None:
+                    turn.recovery_permit = (permit if 200 <= status < 300 and
+                        not any(str(k).casefold() == 'retry-after' for k in response.headers)
+                        else None)
                 return {
                     "path": response.path,
                     "bytes": response.bytes_written,
