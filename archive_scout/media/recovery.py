@@ -22,7 +22,9 @@ def record_media_failure(db: sqlite3.Connection, capture_id: int, category: str,
     previous = db.execute("SELECT failure_count,fingerprint,repetitions FROM media_retry_decisions WHERE media_capture_id=?", (capture_id,)).fetchone()
     if previous is None:
         previous = db.execute("SELECT failure_count,'',0 FROM media_retry_schedule WHERE media_capture_id=?",(capture_id,)).fetchone()
-    failures = min(1000000, int(previous[0]) + 1 if previous else 1)
+    previous_count = int(previous[0]) if previous else 0
+    shared = category == "rate_limit"
+    failures = min(1000000, previous_count + int(not shared))
     evidence = {}
     if exception is not None:
         from ..network.transports import exception_chain
@@ -45,7 +47,9 @@ def record_media_failure(db: sqlite3.Connection, capture_id: int, category: str,
     if repetitions >= 3 and category in {'incomplete_representation','incomplete_media_representation','payload_digest_mismatch','content_encoding_mismatch'}:
         delay = max(delay,min(60.0,network.retry_max_seconds))
     delay = max(0.1, delay) * (0.9 + (capture_id % 17) / 85.0)
-    next_eligible_at = time.time() + delay
+    if shared:
+        delay = 1.0  # The shared gate owns the pause, not the item's exponential ladder.
+    next_eligible_at = max(time.time() + delay, float(getattr(exception, "not_before_epoch", None) or 0))
     db.execute("""INSERT INTO media_retry_schedule(media_capture_id,next_eligible_at,failure_count,last_category,last_status,updated_at)
       VALUES(?,?,?,?,?,?) ON CONFLICT(media_capture_id) DO UPDATE SET next_eligible_at=excluded.next_eligible_at,
       failure_count=excluded.failure_count,last_category=excluded.last_category,last_status=excluded.last_status,updated_at=excluded.updated_at""",
@@ -58,6 +62,21 @@ def record_media_failure(db: sqlite3.Connection, capture_id: int, category: str,
 def clear_media_retry(db: sqlite3.Connection, capture_id: int) -> None:
     db.execute("DELETE FROM media_retry_schedule WHERE media_capture_id=?", (capture_id,))
     db.execute("DELETE FROM media_retry_decisions WHERE media_capture_id=?", (capture_id,))
+
+
+def _legacy_sql(placeholders):
+    return """SELECT mc.id,e.category,e.http_status FROM media_captures mc
+            CROSS JOIN errors e ON e.id=(
+                SELECT err.id FROM errors err INDEXED BY errors_media_lookup_idx
+                WHERE err.media_capture_id=mc.id AND err.retryable=1
+                  AND err.resolved=0 AND err.ignored=0
+                ORDER BY err.last_seen DESC,err.id DESC LIMIT 1)
+            WHERE mc.id>? AND mc.query_signature IN (""" + placeholders + """)
+              AND mc.state='error'
+              AND NOT EXISTS(SELECT 1 FROM media_retry_decisions d WHERE d.media_capture_id=mc.id)
+              AND NOT EXISTS(SELECT 1 FROM media_retry_schedule s WHERE s.media_capture_id=mc.id)
+            ORDER BY mc.id LIMIT 256"""
+
 
 
 def recover_active_media(config: ProjectConfig, db: sqlite3.Connection, stop: threading.Event,
@@ -79,15 +98,18 @@ def recover_active_media(config: ProjectConfig, db: sqlite3.Connection, stop: th
     placeholders = ','.join('?' for _ in signatures)
     # Legacy retryable active errors are adopted once, preserving their old
     # evidence. Historical signatures are never swept into the current run.
+    legacy_after = 0
+    legacy_done = False
+
     def adopt_legacy_batch() -> bool:
+        nonlocal legacy_after, legacy_done
+        if legacy_done:
+            return False
         outstanding = db.execute(
-        "SELECT mc.id, e.category, e.http_status FROM media_captures mc JOIN errors e ON e.media_capture_id=mc.id "
-        "WHERE mc.query_signature IN (" + placeholders + ") AND mc.state='error' "
-        "AND e.retryable=1 AND e.resolved=0 AND e.ignored=0 "
-        "AND NOT EXISTS(SELECT 1 FROM media_retry_decisions d WHERE d.media_capture_id=mc.id) "
-        "AND NOT EXISTS(SELECT 1 FROM media_retry_schedule s WHERE s.media_capture_id=mc.id) "
-        "GROUP BY mc.id LIMIT 256", signatures).fetchall()
+            _legacy_sql(placeholders), (legacy_after, *signatures)).fetchall()
+        legacy_done = len(outstanding) < 256
         if outstanding:
+            legacy_after = outstanding[-1][0]
             with db:
                 for cid, category, status in outstanding:
                     record_media_failure(db, int(cid), str(category), status, True, config)
@@ -123,9 +145,9 @@ def recover_active_media(config: ProjectConfig, db: sqlite3.Connection, stop: th
             sweep_started = time.time()
         args = tuple(signatures)
         due = db.execute(
-            "SELECT s.media_capture_id,s.next_eligible_at FROM media_retry_schedule s JOIN media_captures mc ON mc.id=s.media_capture_id "
+            "SELECT s.media_capture_id,s.next_eligible_at FROM media_retry_schedule s INDEXED BY media_retry_due_idx CROSS JOIN media_captures mc ON mc.id=s.media_capture_id "
             "WHERE mc.query_signature IN (" + placeholders + ") AND mc.state='error' AND s.next_eligible_at<=? AND (s.next_eligible_at,s.media_capture_id)>(?,?) "
-            "AND EXISTS(SELECT 1 FROM errors e WHERE e.media_capture_id=mc.id "
+            "AND EXISTS(SELECT 1 FROM errors e INDEXED BY errors_media_lookup_idx WHERE e.media_capture_id=mc.id "
             "AND e.retryable=1 AND e.resolved=0 AND e.ignored=0) "
             "ORDER BY s.next_eligible_at,s.media_capture_id LIMIT 128", (*args, sweep_started, *sweep_cursor)).fetchall()
         if due:
@@ -140,9 +162,9 @@ def recover_active_media(config: ProjectConfig, db: sqlite3.Connection, stop: th
                 sweep_progress = True
             continue
         earliest = db.execute(
-            "SELECT MIN(s.next_eligible_at) FROM media_retry_schedule s JOIN media_captures mc ON mc.id=s.media_capture_id "
+            "SELECT MIN(s.next_eligible_at) FROM media_retry_schedule s INDEXED BY media_retry_due_idx CROSS JOIN media_captures mc ON mc.id=s.media_capture_id "
             "WHERE mc.query_signature IN (" + placeholders + ") AND mc.state='error' "
-            "AND EXISTS(SELECT 1 FROM errors e WHERE e.media_capture_id=mc.id "
+            "AND EXISTS(SELECT 1 FROM errors e INDEXED BY errors_media_lookup_idx WHERE e.media_capture_id=mc.id "
             "AND e.retryable=1 AND e.resolved=0 AND e.ignored=0)", args).fetchone()
         if earliest is None or earliest[0] is None:
             return

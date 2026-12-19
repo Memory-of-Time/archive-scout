@@ -2023,12 +2023,12 @@ class ArchiveScoutApp(tk.Tk):
         try:
             paths, counts = run_media_discovery(source, root / "reports" / "domain-media-index", media_kind,
                 start, end, stop_event=self.stop_event, callback=self.on_engine_event)
-            message = f"{counts['matches']:,} distinct {media_kind} URLs indexed.\n\n{paths['urls']}"
+            message = f"{counts['matches']:,} {media_kind} candidate lines written.\n\n{paths['urls']}"
             if counts["complete_scope"]:
                 self.events.put(("complete", OperationPaths(paths, message=message)))
             else:
                 self.events.put(("incomplete_result", {
-                    "message": message + f"\n\nUnfinished domains and years: {paths['deferred']}",
+                    "message": message + f"\n\n{counts['unfinished_domains']:,} domains unfinished. {counts.get('first_unresolved', '')}",
                     "paths": dict(paths),
                 }))
         except Stopped:

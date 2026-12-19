@@ -192,7 +192,7 @@ def build_parser() -> argparse.ArgumentParser:
     discover.add_argument("domains", type=Path, help="UTF-8 text file with one domain per line")
     discover.add_argument("--output-dir", type=Path, required=True)
     selection = discover.add_mutually_exclusive_group(required=True)
-    selection.add_argument("--media", choices=MEDIA_KINDS, help="Index every year for *.example.com/* entries")
+    selection.add_argument("--media", choices=MEDIA_KINDS, help="Index full-range CDX candidates for *.example.com/* entries")
     selection.add_argument("--url-filter", help="Legacy one-page search using a Java URL regex")
     discover.add_argument("--from", dest="from_date")
     discover.add_argument("--to", dest="to_date")
@@ -307,9 +307,9 @@ def _run_command(args: argparse.Namespace) -> int:
         if discovery:
             result["coverage"] = counts
             if args.media:
-                result["message"] = f"{counts['matches']:,} distinct {args.media} URLs indexed."
+                result["message"] = f"{counts['matches']:,} {args.media} candidate lines written."
                 if outcome == "incomplete":
-                    result["message"] += " Unfinished domains and years were saved."
+                    result["message"] += f" {counts['unfinished_domains']:,} unfinished domains retained."
             else:
                 result["message"] = (f"Discovery pass finished with {counts['matches']:,} matching URLs, "
                                      f"{counts.get('deferred', 0):,} deferred domains and "

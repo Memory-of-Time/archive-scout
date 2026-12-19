@@ -577,7 +577,7 @@ def download_media(
                                 (utc_now(), row["id"]))
                             record_error(database, "media_download", "rate_limit", repr(exc),
                                 media_capture_id=int(row["id"]), http_status=getattr(exc,"status",429),retryable=True)
-                            record_media_failure(database, int(row["id"]), "rate_limit", getattr(exc,"status",429), True, config)
+                            record_media_failure(database, int(row["id"]), "rate_limit", getattr(exc,"status",429), True, config, exception=exc)
                         if callback:
                             callback(ProgressEvent("rate_limit",
                                 "Media capture was rate-limited; retained for later retry without stopping local work."))
@@ -688,7 +688,7 @@ def retry_media_errors(
         rows = database.execute(
             """SELECT mc.id FROM media_captures mc WHERE mc.query_signature=? AND mc.id>? AND
                 ((mc.state='error' AND EXISTS (
-                    SELECT 1 FROM errors e WHERE e.media_capture_id=mc.id
+                    SELECT 1 FROM errors e INDEXED BY errors_media_lookup_idx WHERE e.media_capture_id=mc.id
                     AND e.resolved=0 AND e.ignored=0 AND """ + error_predicate + category_sql + "))"
             + pending_clause + ")"
             + latest_decision + selection_sql + " ORDER BY mc.id LIMIT 1000",

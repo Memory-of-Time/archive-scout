@@ -133,15 +133,15 @@ def _recovery_replay_endpoint(url):
 
 
 def _qualified_missing_replay(response, rejection):
-    # The ordinary HTTP classifier remains unchanged. For recovery credit
-    # require additional evidence that this 404 came from the replay service,
-    # not an ambiguous proxy/frontend 404 or a Retry-After response.
+    # A proxy or external destination can also return a 404.
     fields = {str(k).casefold(): str(v) for k, v in response.headers.items()}
     return (rejection.status == 404 and rejection.category == 'missing_capture'
             and _recovery_replay_endpoint(response.final_url)
             and 'retry-after' not in fields
-            and bool(fields.get('x-app-server') or
-                'not archived' in fields.get('x-archive-wayback-runtime-error', '').casefold()))
+            and bool('not archived' in fields.get('x-archive-wayback-runtime-error', '').casefold()
+                     or (fields.get('x-app-server') and (
+                         'x-archive-orig-date' in fields or 'x-archive-src' in fields
+                         or 'memento-datetime' in fields))))
 
 
 class RateLimitDeferred(TransientRequestError):
@@ -271,6 +271,7 @@ class HttpClient:
         self.response_callback = response_callback
         self.host_gate = host_gate or SharedHostGate()
         self.coordinated_connection_recovery = bool(coordinated_connection_recovery)
+        self.service_workers = max(1, int(pool_size))
         self.connection_failure_threshold = max(2, int(connection_failure_threshold))
         self.connection_retry_seconds = max(1.0, float(connection_retry_seconds))
         self.rate_limit_attempts = max(1, int(rate_limit_attempts or 4))
@@ -326,11 +327,11 @@ class HttpClient:
         return True
 
     def _received_headers(self, permit, status):
-        if replay_turn.get() is not None and isinstance(self.host_gate, SharedHostGate):
+        if isinstance(self.host_gate, SharedHostGate):
             self.host_gate.note_response_headers(permit, status)
         if status in {429, 503} or 300 <= status < 400:
             return
-        self.host_gate.finish_request(permit, recovered=True)
+        self.host_gate.finish_request(permit, recovered=status < 500)
         if self.coordinated_connection_recovery:
             self.host_gate.connection_success()
 
@@ -357,10 +358,11 @@ class HttpClient:
         """
         retry_header = fields.get('retry-after') or fields.get('Retry-After')
         wait_seconds = 0.0
-        if status == 429 or (status == 503 and (retry_header or (download and replay_turn.get() is None))):
-            wait_seconds = self.host_gate.pause_for_rate_limit(parse_retry_after(retry_header), f'HTTP {status}')
-        elif status == 503 and download and isinstance(self.host_gate, SharedHostGate):
-            wait_seconds = self.host_gate.replay_service_unavailable(permit, url)
+        retry_after = parse_retry_after(retry_header)
+        if status == 429 or (status == 503 and retry_after is not None):
+            wait_seconds = self.host_gate.pause_for_rate_limit(retry_after, f'HTTP {status}')
+        elif status == 503 and isinstance(self.host_gate, SharedHostGate):
+            wait_seconds = self.host_gate.replay_service_unavailable(permit, url, self.service_workers)
         else:
             return
         observed.update(status=int(status), wait_seconds=wait_seconds,
@@ -449,7 +451,9 @@ class HttpClient:
                 status = int(response.status)
 
                 retry_after_header = response.headers.get("retry-after") or response.headers.get("Retry-After")
-                if status == 429 or (status == 503 and retry_after_header):
+                if status in (429, 503) and not header_control:
+                    self._received_control_headers(permit, status, response.headers, header_control, url=url)
+                if status == 429 or (status == 503 and header_control.get("wait_seconds", 0) > 0):
                     retry_after = parse_retry_after(retry_after_header)
                     rate_attempt += 1
                     wait_seconds = (self._remaining_control_pause(header_control) if header_control.get('status') == status else
@@ -462,7 +466,7 @@ class HttpClient:
                             f"HTTP {status}; all Wayback requests paused",
                             wait_seconds,
                         )
-                    attempts_exhausted = self.rate_limit_attempts > 0 and rate_attempt >= self.rate_limit_attempts
+                    attempts_exhausted = _recovery_replay_endpoint(url) or self.rate_limit_attempts > 0 and rate_attempt >= self.rate_limit_attempts
                     wait_exhausted = self.rate_limit_max_wait > 0 and total_rate_wait > self.rate_limit_max_wait
                     if attempts_exhausted or wait_exhausted:
                         raise RateLimitDeferred(
@@ -473,15 +477,19 @@ class HttpClient:
                         )
                     continue
 
-                self.host_gate.finish_request(permit, recovered=True)
+                self.host_gate.finish_request(permit, recovered=status < 500)
                 if self.coordinated_connection_recovery:
                     self.host_gate.connection_success()
 
                 if status >= 400:
                     if status not in RETRYABLE_STATUS:
-                        raise _permanent_http_rejection(status, url, response.headers, response.data)
+                        rejection = _permanent_http_rejection(status, url, response.headers, response.data)
+                        if (status == 404 and _recovery_replay_endpoint(url)
+                                and not _qualified_missing_replay(response, rejection)):
+                            raise TransientRequestError("Unattributed replay 404; retained for retry", status=404)
+                        raise rejection
                     generic_attempt += 1
-                    if generic_attempt >= self.retries:
+                    if (status == 503 and _recovery_replay_endpoint(url)) or generic_attempt >= self.retries:
                         raise TransientRequestError(
                             f"HTTP {status} after {self.retries} attempts: {url}",
                             status=status,
@@ -647,15 +655,15 @@ class HttpClient:
                 status = int(response.status)
                 retry_after_header = response.headers.get("retry-after") or response.headers.get("Retry-After")
                 retry_after = parse_retry_after(retry_after_header)
-                if turn is not None and isinstance(self.host_gate, SharedHostGate) and not isinstance(self.transport, ResilientTransport):
+                if isinstance(self.host_gate, SharedHostGate) and not isinstance(self.transport, ResilientTransport):
                     self.host_gate.note_response_headers(permit, status)
                 wait_seconds = 0.0
                 if header_control.get('status') == status:
                     wait_seconds = self._remaining_control_pause(header_control) if header_control['wait_seconds'] > 0 else 0.0
-                elif status == 429 or (status == 503 and (retry_after is not None or turn is None)):
+                elif status == 429 or (status == 503 and retry_after is not None):
                     wait_seconds = self.host_gate.pause_for_rate_limit(retry_after, f"HTTP {status}")
                 elif status == 503 and isinstance(self.host_gate, SharedHostGate):
-                    wait_seconds = self.host_gate.replay_service_unavailable(permit, url)
+                    wait_seconds = self.host_gate.replay_service_unavailable(permit, url, self.service_workers)
                 if wait_seconds > 0:
                     self._discard_untracked_partial(destination)
                     rate_attempt += 1
@@ -667,30 +675,29 @@ class HttpClient:
                             rate_attempt, self.rate_limit_attempts,
                             f"HTTP {status}; all Wayback requests paused", wait_seconds,
                         )
-                    attempts_exhausted = self.rate_limit_attempts > 0 and rate_attempt >= self.rate_limit_attempts
-                    wait_exhausted = self.rate_limit_max_wait > 0 and total_rate_wait > self.rate_limit_max_wait
-                    if turn is not None or attempts_exhausted or wait_exhausted:
-                        raise RateLimitDeferred(
-                            f"Wayback continued returning HTTP {status} after {rate_attempt} coordinated pauses. Progress was saved for resume.",
-                            status=status, waited=total_rate_wait,
-                            not_before_epoch=self._restriction_deadline(),
-                        )
-                    continue
+                    raise RateLimitDeferred(
+                        f"Wayback HTTP {status}; shared deadline recorded, progress retained.",
+                        status=status, waited=total_rate_wait,
+                        not_before_epoch=self._restriction_deadline(),
+                    )
 
                 self._observe_response(response, url, turn_started-gate_started,
                                        time.monotonic()-turn_started)
-                self.host_gate.finish_request(permit, recovered=True)
+                self.host_gate.finish_request(permit, recovered=status < 500)
                 if self.coordinated_connection_recovery:
                     self.host_gate.connection_success()
                 if status >= 400:
                     self._discard_untracked_partial(destination)
                     if status not in RETRYABLE_STATUS:
                         rejection = _permanent_http_rejection(status, url, response.headers, response.preview)
+                        if (status == 404 and _recovery_replay_endpoint(url)
+                                and not _qualified_missing_replay(response, rejection)):
+                            raise TransientRequestError("Unattributed replay 404; retained for retry", status=404)
                         if turn is not None and _qualified_missing_replay(response, rejection):
                             self._credit_replay_recovery(turn, permit, status)
                         raise rejection
                     generic_attempt += 1
-                    if generic_attempt >= self.retries:
+                    if status == 503 or generic_attempt >= self.retries:
                         raise TransientRequestError(
                             f"HTTP {status} after {self.retries} attempts: {url}",
                             status=status, splittable=False,

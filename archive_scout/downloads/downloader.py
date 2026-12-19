@@ -38,7 +38,7 @@ from ..utils import atomic_write_bytes, hash_text, normalize_search, utc_now
 from .rate_limit import SharedFixedRateLimiter, shared_host_gate
 from .validation import (AlternateReplayUnverified, IdentityReplayUnverified, classify_exception,
                          check_indexed_body, check_replay_time)
-from .schedule import record_failure, clear_retry, prepare_retry_queue, select_due_retry, automatic_retry_allowed, restore_increased_size_limit, RetryBacklogSampler
+from .schedule import record_failure, clear_retry, prepare_retry_queue, RetryWindow, automatic_retry_allowed, restore_increased_size_limit, RetryBacklogSampler
 from .representation import LayerProof
 from .checkpoint import prove_file, write_receipt, discard_receipt, sync_directory
 from .diagnostics import AcquisitionDiagnostics
@@ -1241,6 +1241,7 @@ def download_archive(
     
             fresh_admitted = 0
             retry_poll_at = 0.0
+            due_window = RetryWindow()
 
             def submit_available() -> None:
                 nonlocal fresh_admitted, fresh_remaining, total, excluded, retry_poll_at, logical_admitted
@@ -1273,6 +1274,9 @@ def download_archive(
                                         fresh_rows.extend(candidates)
                                         excluded += skipped
                                         total += len(candidates)
+                                if (progressive and config.network.persistent_retries
+                                        and fresh_admitted + slots >= 8 and time.monotonic() >= retry_poll_at):
+                                    due_window.fill(database, time.time())
                                 with database_write_lock, database:
                                     database.execute("BEGIN IMMEDIATE")
                                     for _ in range(slots):
@@ -1287,9 +1291,9 @@ def download_archive(
                                         # not rebuild the complete acquisition queue or pool.
                                         if (config.network.persistent_retries and fresh_admitted >= 8
                                                 and not capture_ids and time.monotonic() >= retry_poll_at):
-                                            retry_row = select_due_retry(database, time.time(), persistent=progressive)
+                                            retry_row = due_window.claim(database, time.time())
                                             fresh_admitted = 0
-                                            if progressive and retry_row is None:
+                                            if retry_row is None and not due_window.ready and due_window.after[0] < 0:
                                                 retry_poll_at = time.monotonic() + 2.0
                                         if retry_row is not None:
                                             if any(item["id"] == retry_row["id"] for item in rows):

@@ -1,10 +1,10 @@
 """Media candidate types for the metadata-only domain-list operation."""
 
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 from ..classification import MEDIA_DESCRIPTOR_EXTENSIONS, MEDIA_DESCRIPTOR_MIMES, normalized_mime
 from ..constants import IMAGE_EXTENSIONS, VIDEO_EXTENSIONS
-from ..media.extensions import MEDIA_SUFFIX_PATTERN, extension_from_url
+from ..media.extensions import MEDIA_SUFFIX_PATTERN
 
 # Web, legacy, raster/vector exchange, and camera formats. These are filename
 # hints, not codec or replay validation. References are listed in the README.
@@ -39,27 +39,47 @@ LEGACY_VIDEO_MIMES = {
 MEDIA_KINDS = ("images", "videos")
 
 
+# Decode for inspection only. Split query pairs before decoding so an
+# escaped '&' inside a search term cannot introduce a fake file parameter.
+FILE_KEYS = frozenset("file filename name path url src source video image img media download movie clip stream".split())
+SUFFIXES = IMAGE_SUFFIXES | VIDEO_SUFFIXES | MEDIA_DESCRIPTOR_EXTENSIONS
+BINARY = {"", "-", "application/octet-stream", "binary/octet-stream", "warc/revisit"}
+
+
+def _suffix(path):
+    match = MEDIA_SUFFIX_PATTERN.search(path.rsplit("/", 1)[-1])
+    return match[1].casefold() if match else ""
+
+
 def matches_media(url: str, mimetype: str, kind: str) -> bool:
     mime = normalized_mime(mimetype)
-    suffix = extension_from_url(url)
+    try:
+        parts = urlsplit(url)
+        if parts.scheme.casefold() not in {"http", "https", "ftp"} or not parts.hostname:
+            return False
+        suffix = _suffix(unquote(parts.path))
+        if suffix not in SUFFIXES:
+            for pair in parts.query.split("&"):
+                key, eq, value = pair.partition("=")
+                if eq and unquote(key).casefold() in FILE_KEYS:
+                    candidate = _suffix(urlsplit(unquote(value)).path)
+                    if candidate in SUFFIXES:
+                        suffix = candidate
+                        break
+    except ValueError:
+        return False
     if suffix in MEDIA_DESCRIPTOR_EXTENSIONS or mime in DESCRIPTOR_MIMES:
         return False
-    if mime.startswith("image/") or mime in LEGACY_IMAGE_MIMES:
-        return kind == "images"
-    if mime.startswith("video/") or mime in LEGACY_VIDEO_MIMES:
-        return kind == "videos"
-    if mime.startswith("audio/"):
-        return False
-    # Legacy download endpoints sometimes put the filename in a query value.
-    # Preserve the original URL in the TXT, including its exact escaping.
-    if suffix not in IMAGE_SUFFIXES and suffix not in VIDEO_SUFFIXES and "?" in url:
-        query = unquote(url.partition("?")[2].partition("#")[0])
-        suffix = next((match[1].lower() for match in MEDIA_SUFFIX_PATTERN.finditer(query)), suffix)
+    image = mime.startswith("image/") or mime in LEGACY_IMAGE_MIMES
+    video = mime.startswith("video/") or mime in LEGACY_VIDEO_MIMES
     if kind == "images":
-        return suffix in IMAGE_SUFFIXES
-    # Transport stream and TypeScript share .ts. Accept ambiguous streams
-    # with binary/unspecified metadata or the explicit video MIME above.
-    if suffix == ".ts" and mime not in {"", "-", "application/octet-stream", "binary/octet-stream",
-                                        "application/mp2t", "application/mpeg", "warc/revisit"}:
+        return image or suffix in IMAGE_SUFFIXES
+    if kind != "videos":
         return False
-    return suffix in VIDEO_SUFFIXES
+    # ASF is a container. Explicit audio is negative evidence for ambiguous
+    # ASF, not for unambiguous filenames such as WMV mislabeled as audio.
+    if suffix in {".asf", ".rm", ".wm", ".ogx"} and mime.startswith("audio/"):
+        return False
+    if suffix == ".ts" and not video:
+        return mime in BINARY or mime in {"application/mp2t", "application/mpeg"}
+    return video or suffix in VIDEO_SUFFIXES

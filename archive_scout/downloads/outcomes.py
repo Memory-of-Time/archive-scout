@@ -19,7 +19,7 @@ def text_unavailable(alias='c'):
         AND EXISTS (SELECT 1 FROM errors evidence INDEXED BY errors_capture_lookup_idx
             WHERE evidence.capture_id={alias}.id
             AND evidence.operation='download' AND evidence.retryable=0
-            AND evidence.resolved=0 AND evidence.ignored=0
+            AND evidence.resolved=0
             AND outcome.routing='failed_nonretryable:'||evidence.category)))"""
 
 
@@ -27,9 +27,10 @@ def media_unavailable(alias='mc'):
     return f"""({alias}.state='error' AND EXISTS (
         SELECT 1 FROM media_retry_decisions outcome WHERE outcome.media_capture_id={alias}.id
         AND outcome.retryable=0 AND outcome.category IN ('missing_capture','wayback_excluded','robots_blocked')
-        AND EXISTS (SELECT 1 FROM errors evidence WHERE evidence.media_capture_id={alias}.id
+        AND EXISTS (SELECT 1 FROM errors evidence INDEXED BY errors_media_lookup_idx
+            WHERE evidence.media_capture_id={alias}.id
             AND evidence.operation='media_download' AND evidence.retryable=0
-            AND evidence.resolved=0 AND evidence.ignored=0
+            AND evidence.resolved=0
             AND evidence.category=outcome.category)))"""
 
 

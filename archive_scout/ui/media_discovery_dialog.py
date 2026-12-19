@@ -24,7 +24,7 @@ class MediaDiscoveryDialog(simpledialog.Dialog):
         entry = ttk.Entry(master, textvariable=self.source, width=48)
         entry.grid(row=1, column=0, columnspan=2, sticky="ew")
         ttk.Button(master, text="Browse…", command=self.browse).grid(row=1, column=2, padx=(8, 0))
-        ttk.Label(master, text="Use one *.example.com/* entry per line.").grid(
+        ttk.Label(master, text="Use one *.example.com/* entry per line.\nCDX candidates append to indexed_urls.txt. Duplicates are possible.").grid(
             row=2, column=0, columnspan=3, sticky="w", pady=(4, 12))
         for column, media_kind in enumerate(MEDIA_KINDS):
             ttk.Radiobutton(master, text=media_kind.capitalize(), variable=self.kind, value=media_kind).grid(

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-VERSION = "1.3.4"
+VERSION = "1.4.0"
 SCHEMA_VERSION = 13
 APP_NAME = "Archive Scout"
 CDX_URL = "https://web.archive.org/cdx/search/cdx"

@@ -1,4 +1,4 @@
-# Archive Scout v1.3.4
+# Archive Scout v1.4.0
 
 **Archive Scout** is an independent, cross-platform desktop and command-line tool for researching and preserving public Wayback Machine captures. It indexes archived URLs, acquires and validates saved bodies, scans selected keyword sets, supports media discovery, and produces reports.
 
@@ -48,7 +48,15 @@ Automatic Research Intelligence indexing is optional and off by default, includi
 
 Select **Index media URLs from a domain list** and press **Start**. Select a UTF-8 `.txt` file with one `*.example.com/*` entry per line, choose **Images** or **Videos**, and set your date range. The default is 1996 through the current year. Each entry covers the named domain and its subdomains.
 
-Scout follows CDX continuation keys in every calendar year in the range. It writes each distinct original URL on its own line in `indexed_urls.txt` under `reports/domain-media-index`. The operation requests capture metadata only. Use the same file contents, media type, and dates to resume. The companion `unfinished_domains.tsv` lists the next year and reason for each unfinished domain. Completion applies to the selected public CDX scope. Files Wayback never captured or exposed are outside that scope.
+Scout reads the whole inclusive range through the public CDX metadata endpoint. The GUI writes candidate originals to `indexed_urls.txt` under `reports/domain-media-index`. The CLI uses the output directory you supply. Resume with the same input bytes, media type, dates and output directory. The private v3 checkpoint keeps earlier v1 and v2 inventories separate. Stop Scout before moving or editing the output. Missing, replaced, modified-tail and short files stop recovery. The tail check cannot detect arbitrary interior edits.
+
+Each line preserves the provider's spelling and escaping. Duplicates within the current key are suppressed up to 256 originals or 32 KiB. Overflow, different keys, overlapping input domains and retraversal can produce duplicate lines. Counts describe lines, not globally distinct files. Overlapping domains remain independent, including exclusions. A completed traversal does not establish that the provider exposed every record. Recent deltas and forward shifts can escape detection. An incomplete result retains unresolved work. No replay bodies are fetched.
+
+## v1.4.0 candidate changes
+
+* The shared host gate retains provider restrictions. Isolated bare 503s use item retries. Sustained failures can trigger a single recovery probe after a fixed pause. Worker caps and start spacing are unchanged.
+* Media retry adoption selects the newest eligible error by last observation and then ID. Text admission checks bounded due batches outside the writer lock and revalidates the claim inside it.
+* Domain media discovery writes a growing TXT with transactional checkpoints. The unverified numbered implementation remains isolated. Production uses native JSON continuation keys. This candidate requires validation before release.
 
 ```bash
 archive-scout discover-urls domains.txt --media videos --from 1996 --to 2026 --output-dir reports/domain-media-index

@@ -26,6 +26,12 @@ class CooldownStore:
             lease_utc REAL, reason TEXT, recovered_utc REAL)""")
         self.db.execute("INSERT OR IGNORE INTO cooldown VALUES(1,0,0,0,'',0)")
 
+        # Only the legacy bare-only lineage is unambiguous. Preserve mixed,
+        # unknown, leased and explicit provider deadlines, including long ones.
+        self.db.execute("""UPDATE cooldown SET until_utc=0,level=0,reason=''
+            WHERE id=1 AND reason=? AND level BETWEEN 1 AND 12
+            AND lease_utc=0 AND recovered_utc=0 AND until_utc>0""", (BARE_503_REASON,))
+
     def read(self):
         return self.db.execute(
             "SELECT until_utc,level,lease_utc,reason,recovered_utc FROM cooldown WHERE id=1"
@@ -34,21 +40,15 @@ class CooldownStore:
     def pause(self, now, retry_after, reason, base, maximum):
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            until, level, _, previous_reason, recovered = self.read()
-            if recovered and now - recovered >= 300:
-                level = 0
-            # Retain the incident lineage in the existing reason field, even
-            # after reopening. An old/unknown level or a hard control must
-            # never become eligible for bare-503-only decay merely because
-            # a subsequent bare response arrives.
-            if reason == BARE_503_REASON and (retry_after or
-                    (level and previous_reason != BARE_503_REASON)):
+            until, _, _, previous, _ = self.read()
+            delay = retry_after if retry_after is not None and retry_after > 0 else base
+            end = now + max(1.0, delay)
+            if reason == BARE_503_REASON and retry_after is not None:
                 reason = _MIXED_503_REASON
-            # Responses already in flight belong to the same incident.
-            if now >= until:
-                level = min(12, level + 1)
-            delay = retry_after if retry_after and retry_after > 0 else min(maximum, base * 2 ** max(0, level-1))
-            until = max(until, now + max(1.0, delay))
+            if until > end:
+                reason = previous
+            until = max(until, end)
+            level = 1
             self.db.execute("""UPDATE cooldown SET until_utc=?,level=?,lease_utc=0,
                 reason=?,recovered_utc=0 WHERE id=1""", (until, level, reason))
         return self.read()
@@ -66,22 +66,9 @@ class CooldownStore:
             self.db.execute("""UPDATE cooldown SET until_utc=0,lease_utc=0,recovered_utc=?
                 WHERE id=1 AND lease_utc=?""", (now, lease))
         else:
-            self.db.execute("UPDATE cooldown SET lease_utc=0 WHERE id=1 AND lease_utc=?", (lease,))
-
-    def decay(self, expected):
-        """CAS one level of a recovered, wholly bare-503 incident.
-
-        The expected recovery epoch and level fence concurrent windows, new
-        incidents and lease holders. Old clients can read/write this schema;
-        an old client clearing the reason simply disables this optimization.
-        No active deadline, lease or recovery timestamp is changed.
-        """
-        until, level, lease, reason, recovered = expected
-        if until or lease or level <= 0 or reason != BARE_503_REASON or not recovered:
-            return False
-        return bool(self.db.execute("""UPDATE cooldown SET level=level-1 WHERE id=1
-            AND until_utc=0 AND lease_utc=0 AND level=? AND reason=? AND recovered_utc=?""",
-            (level, reason, recovered)).rowcount)
+            # One failed probe buys one fixed quiet period across processes.
+            self.db.execute("""UPDATE cooldown SET lease_utc=0,until_utc=MAX(until_utc,?)
+                WHERE id=1 AND lease_utc=?""", (now + 30, lease))
 
     def close(self):
         self.db.close()

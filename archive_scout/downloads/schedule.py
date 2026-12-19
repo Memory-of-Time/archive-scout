@@ -117,13 +117,16 @@ def record_failure(database: sqlite3.Connection, capture_id: int, category: str,
     previous = database.execute(
         "SELECT failure_count FROM text_retry_schedule WHERE capture_id=?", (capture_id,)
     ).fetchone()
-    count = min(1_000_000, (int(previous[0]) if previous else 0) + 1)
+    shared = category == "rate_limit" or (status == 503 and not_before > 0)
+    count = min(1_000_000, (int(previous[0]) if previous else 0) + int(not shared))
     # Deterministic capture-ID jitter disperses retries across restarts, without
     # a process-local RNG and without a large in-memory scheduling heap.
     backoff = min(max(1.0, max_seconds), max(0.1, base_seconds) * 2 ** min(12, count-1))
     if count >= 3 and category in {'incomplete_representation', 'payload_digest_mismatch', 'content_encoding_mismatch'}:
         backoff = max(backoff, min(60.0, max(1.0, max_seconds)))
     delay = backoff * (0.90 + (capture_id % 17) / 85.0)
+    if shared:
+        delay = 1.0
     next_eligible_at = max(time.time() + delay, not_before)
     database.execute("""INSERT INTO text_retry_schedule
         (capture_id,next_eligible_at,failure_count,last_category,last_status,updated_at)
@@ -178,6 +181,47 @@ def prepare_retry_queue(database, *, populate=True):
         CROSS JOIN captures c ON c.id=sched.capture_id
         WHERE c.state='error' AND NOT EXISTS
           (SELECT 1 FROM archive_scout_download_queue q WHERE q.id=c.id) AND ''' + _ACTIVE_RETRY)
+
+
+class RetryWindow:
+    """Per-operation, read-only lookahead. Durable schedule remains authoritative."""
+
+    def __init__(self, width=512):
+        from collections import deque
+        self.ready = deque()
+        self.after = (-1.0, -1)
+        self.width = width
+
+    def fill(self, database, now):
+        if self.ready:
+            return
+        # Limit the raw index range BEFORE the membership/error probes.
+        # A sparse scope cannot hold the writer lock for a multi-million row scan.
+        rows = database.execute("""WITH batch AS MATERIALIZED (
+            SELECT next_eligible_at,capture_id FROM text_retry_schedule INDEXED BY text_retry_due_idx
+            WHERE (next_eligible_at,capture_id)>(?,?) AND next_eligible_at<=?
+            ORDER BY next_eligible_at,capture_id LIMIT ?)
+            SELECT b.next_eligible_at,b.capture_id,
+                CASE WHEN c.state='error' AND NOT EXISTS (
+                    SELECT 1 FROM archive_scout_download_queue q WHERE q.id=c.id)
+                    AND """ + _ACTIVE_RETRY + """ THEN 1 ELSE 0 END
+            FROM batch b LEFT JOIN captures c ON c.id=b.capture_id
+            ORDER BY b.next_eligible_at,b.capture_id""", (*self.after, now, self.width)).fetchall()
+        self.after = tuple(rows[-1][:2]) if len(rows) == self.width else (-1.0, -1)
+        self.ready.extend((due, cid) for due, cid, eligible in rows if eligible)
+
+    def claim(self, database, now):
+        """Must run inside the same BEGIN IMMEDIATE as the downloading update."""
+        if not database.in_transaction:
+            raise RuntimeError("Retry claim requires the admission transaction")
+        if not self.ready:
+            return None
+        due, cid = self.ready.popleft()
+        return database.execute("""SELECT c.* FROM captures c
+            JOIN text_retry_schedule s ON s.capture_id=c.id
+            WHERE c.id=? AND c.state='error' AND s.next_eligible_at=? AND s.next_eligible_at<=?
+            AND NOT EXISTS(SELECT 1 FROM archive_scout_download_queue q WHERE q.id=c.id)
+            AND """ + _ACTIVE_RETRY, (cid, due, now)).fetchone()
 
 
 def select_due_retry(database, now, *, persistent=False):
