@@ -111,7 +111,7 @@ class LeanRebuildTests(unittest.TestCase):
     def test_throttle_fallback_does_not_grow_over_repeated_incidents(self):
         gate=SharedHostGate(base_pause=5,max_pause=5)
         waits=[gate.pause_for_rate_limit(None,'HTTP 429') for _ in range(3)]
-        self.assertTrue(all(4.9<=value<=5.1 for value in waits),waits)
+        self.assertTrue(all(29.9<=value<=30.1 for value in waits),waits)
 
 
 if __name__=='__main__':

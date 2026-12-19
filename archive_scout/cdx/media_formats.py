@@ -76,9 +76,9 @@ def matches_media(url: str, mimetype: str, kind: str) -> bool:
         return image or suffix in IMAGE_SUFFIXES
     if kind != "videos":
         return False
-    # ASF is a container. Explicit audio is negative evidence for ambiguous
-    # ASF, not for unambiguous filenames such as WMV mislabeled as audio.
-    if suffix in {".asf", ".rm", ".wm", ".ogx"} and mime.startswith("audio/"):
+    # These containers can carry audio alone. Explicit audio is negative
+    # evidence for them, but not for WMV mislabeled as audio.
+    if suffix in {".asf", ".rm", ".wm", ".ogx", ".mp4"} and mime.startswith("audio/"):
         return False
     if suffix == ".ts" and not video:
         return mime in BINARY or mime in {"application/mp2t", "application/mpeg"}

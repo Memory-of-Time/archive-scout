@@ -285,9 +285,14 @@ class SharedHostGate:
     def permit_is_current(self, permit: HostPermit) -> bool:
         with self.condition:
             self._refresh()
-            if permit.generation != self.generation:
-                return False
             if self.blocked_until > time.monotonic():
+                return False
+            # A successful recovery probe may still be finishing its logical
+            # request after headers reopened the gate. A subsequent pause
+            # advances the generation and invalidates this exception.
+            if permit.probe and self.generation == permit.generation + 1:
+                return not self.probe_required and not self.probe_inflight
+            if permit.generation != self.generation:
                 return False
             if permit.probe:
                 return self.probe_required and self.probe_inflight

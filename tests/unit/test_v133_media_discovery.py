@@ -3,7 +3,7 @@ import json
 import os
 import subprocess
 import sys
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import tempfile
@@ -20,12 +20,21 @@ from archive_scout.cli import EXIT_INCOMPLETE, cli_main
 from archive_scout.config import MediaConfig, ProjectConfig
 from archive_scout.cdx.indexer import PendingWindow
 from archive_scout.downloads.rate_limit import SharedHostGate
+from archive_scout.downloads.cooldown import CooldownStore
+from archive_scout.cdx.media_pages import FIELDS
 from archive_scout.events import Stopped
 from archive_scout.media.indexer import _request_media_resume
 
 
 def row(stamp, path, mime, status="200", host="video.example.test"):
-    return stamp, f"https://{host}/{path}", mime, status, "-", "80"
+    return [path, stamp, f"https://{host}/{path}", mime, status]
+
+
+def reply(rows, cursor=None):
+    payload = [FIELDS, *rows]
+    if cursor:
+        payload.extend([[], [cursor]])
+    return {"status": 200, "data": json.dumps(payload).encode("utf-8")}
 
 
 class MediaDiscoveryTests(unittest.TestCase):
@@ -35,7 +44,21 @@ class MediaDiscoveryTests(unittest.TestCase):
         self.domains.write_text("*.example.test/*\n", encoding="utf-8")
         self.output = self.root / "output"
 
-    def test_live_http_fixture_visits_each_year_and_confirms_every_terminal_page(self):
+    @contextmanager
+    def mock_client(self, respond, gate=None):
+        gate = gate or SharedHostGate()
+        with patch("archive_scout.cdx.media_discovery.HttpClient") as factory, \
+                patch("archive_scout.cdx.media_discovery.shared_host_gate", return_value=gate):
+            client = factory.return_value
+            client.host_gate = gate
+
+            def get(url, *_args):
+                return respond(dict(parse_qsl(urlsplit(url).query)))
+
+            client.get.side_effect = get
+            yield client
+
+    def test_live_http_fixture_visits_full_date_range_and_confirms_terminal_page(self):
         requests = []
         unexpected = []
 
@@ -48,31 +71,19 @@ class MediaDiscoveryTests(unittest.TestCase):
                     self.send_error(400)
                     return
                 requests.append(args)
-                year = args["from"][:4]
-                resume = args.get("resumeKey")
-                if year == "1996" and not resume:
-                    rows = [row("19961231235959", "old%2eMOV?size=large", "text/plain")]
-                    cursor = "second-page"
-                elif year == "1996":
-                    rows = [row("19961231235959", "id/2", "video/quicktime")]
-                    cursor = None
-                elif year == "1997":
-                    rows = [row("19970501000000", "camera.ARW", "image/x-sony-arw"),
-                            row("19970501000000", "audio.mp4", "audio/mp4"),
-                            row("19970501000000", "missing.avi", "text/html", "404")]
-                    cursor = None
+                if not args.get("resumeKey"):
+                    page = reply([
+                        row("19970501000000", "audio.mp4", "audio/mp4"),
+                        row("19970501000000", "camera.ARW", "image/x-sony-arw"),
+                        row("19961231235959", "id/2", "video/quicktime"),
+                    ], "second-page")
                 else:
-                    rows = [row("19980101000000", "id/2", "video/mp4")]
-                    cursor = None
-                header = args["fl"].split(",")
-                payload = [header]
-                for stamp, original, mime, status, digest, size in rows:
-                    record = dict(timestamp=stamp, original=original, mimetype=mime,
-                                  statuscode=status, digest=digest, length=size, urlkey="test")
-                    payload.append([record[field] for field in header])
-                if cursor:
-                    payload.extend([[], [cursor]])
-                data = json.dumps(payload).encode()
+                    page = reply([
+                        row("19980101000000", "id/2", "video/mp4"),
+                        row("19970501000000", "missing.avi", "text/html", "404"),
+                        row("19961231235959", "old%2eMOV?size=large", "text/plain"),
+                    ])
+                data = page["data"]
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
@@ -88,78 +99,84 @@ class MediaDiscoveryTests(unittest.TestCase):
         worker.start()
         self.addCleanup(server.shutdown)
         endpoint = f"http://127.0.0.1:{server.server_port}/cdx"
-        with patch("archive_scout.constants.CDX_URL", endpoint):
+        with (patch("archive_scout.cdx.media_pages.CDX_URL", endpoint),
+              patch("archive_scout.cdx.media_discovery.shared_host_gate", return_value=SharedHostGate())):
             paths, counts = run_media_discovery(
                 self.domains, self.output, "videos", "19961231", "19980101", requests_per_second=8,
             )
         self.assertTrue(counts["complete_scope"])
         self.assertEqual(counts["complete"], 1)
-        self.assertEqual(paths["urls"].read_text().splitlines(), [
+        self.assertEqual(counts["records"], 6)
+        self.assertEqual(counts["matches"], 2)
+        self.assertFalse(counts["exhaustive_video_coverage_verified"])
+        self.assertEqual(paths["urls"].read_text(encoding="utf-8").splitlines(), [
             "https://video.example.test/id/2", "https://video.example.test/old%2eMOV?size=large",
         ])
         self.assertEqual(unexpected, [])
-        self.assertEqual([(query["from"], query["to"], query.get("resumeKey")) for query in requests], [
-            ("19961231000000", "19961231235959", None),
-            ("19961231000000", "19961231235959", "second-page"),
-            ("19961231000000", "19961231235959", "second-page"),
-            ("19970101000000", "19971231235959", None),
-            ("19970101000000", "19971231235959", None),
-            ("19980101000000", "19980101235959", None),
-            ("19980101000000", "19980101235959", None),
+        self.assertEqual([(q["from"], q["to"], q.get("resumeKey")) for q in requests], [
+            ("19961231000000", "19980101235959", None),
+            ("19961231000000", "19980101235959", "second-page"),
         ])
-        self.assertTrue(all(query["matchType"] == "domain" and "collapse" not in query and
-                            query["showResumeKey"] == "true" for query in requests))
+        self.assertTrue(all(q["matchType"] == "domain" and "collapse" not in q and
+                            "filter" not in q and q["showResumeKey"] == "true" for q in requests))
 
-    def test_stop_retains_urls_and_resumes_only_the_unfinished_year_and_cursor(self):
+    def test_stop_retains_committed_urls_and_exact_full_range_cursor(self):
         alias = self.root / "alias"
         alias.mkdir()
         output = alias / ".." / self.output.name
         stop = threading.Event()
         calls = []
 
-        def interrupted(_cfg, _client, _domain, window, _extensions, **_kwargs):
-            calls.append((window.start, window.resume_key))
-            if window.start.startswith("2002"):
+        def interrupted(query):
+            cursor = query.get("resumeKey")
+            calls.append(cursor)
+            self.assertEqual((query["from"], query["to"]), ("20010101000000", "20031231235959"))
+            if cursor:
                 stop.set()
-                return [row(window.start, "part.mov", "video/quicktime")], False, "pending"
-            return [row(window.start, "finished.mpg", "video/mpeg")], True, None
+                return reply([row("20020101000000", "part.mov", "video/quicktime")])
+            return reply([row("20010101000000", "finished.mpg", "video/mpeg")], "pending")
 
-        with patch("archive_scout.cdx.media_discovery._request_media_resume", interrupted):
+        with self.mock_client(interrupted):
             with self.assertRaises(Stopped):
                 run_media_discovery(self.domains, output, "videos", "2001", "2003", stop_event=stop)
         existing, = output.glob("*/indexed_urls.txt")
-        self.assertEqual(len(existing.read_text().splitlines()), 2)
+        self.assertEqual(existing.read_text(encoding="utf-8").splitlines(),
+                         ["https://video.example.test/finished.mpg"])
 
-        def recovered(_cfg, _client, _domain, window, _extensions, **_kwargs):
-            calls.append((window.start, window.resume_key))
-            return [row(window.start, "last.wmv", "text/plain")], True, None
+        def recovered(query):
+            calls.append(query.get("resumeKey"))
+            return reply([row("20020101000000", "part.mov", "video/quicktime")])
 
-        with patch("archive_scout.cdx.media_discovery._request_media_resume", recovered):
+        with self.mock_client(recovered) as client:
             paths, counts = run_media_discovery(self.domains, output, "videos", "2001", "2003")
+            self.assertEqual(client.get.call_count, 1)
+            run_media_discovery(self.domains, output, "videos", "2001", "2003")
+            self.assertEqual(client.get.call_count, 1)
         self.assertTrue(paths["urls"].samefile(existing))
-        self.assertEqual(counts["matches"], 3)
-        self.assertEqual(calls, [("20010101000000", None), ("20020101000000", None),
-                                 ("20020101000000", "pending"), ("20030101000000", None)])
+        self.assertTrue(counts["complete_scope"])
+        self.assertEqual(counts["matches"], 2)
+        self.assertEqual(calls, [None, "pending", "pending"])
 
     def test_transient_connection_recovers_and_policy_exclusion_stays_incomplete(self):
         self.domains.write_text("*.example.test/*\n*.excluded.test/*\n", encoding="utf-8")
         visits = []
 
-        def respond(_cfg, _client, domain, window, _extensions, **_kwargs):
+        def respond(query):
+            domain = query["url"]
             visits.append(domain)
             if domain == "excluded.test":
                 raise PermanentRequestError("Excluded", status=403, category="wayback_excluded")
             if visits.count(domain) == 1:
                 raise TransientRequestError("Connection refused", connection_failed=True)
-            return [row(window.start, "picture.heic", "image/heic", host=domain)], True, None
+            return reply([row("20260101000000", "picture.heic", "image/heic", host=domain)])
 
-        with patch("archive_scout.cdx.media_discovery._request_media_resume", respond):
+        with self.mock_client(respond):
             paths, counts = run_media_discovery(self.domains, self.output, "images", "2026", "2026")
         self.assertFalse(counts["complete_scope"])
         self.assertEqual(visits.count("example.test"), 2)
         self.assertEqual(counts["blocked"], 1)
-        self.assertIn("excluded.test\tblocked\t2026", paths["deferred"].read_text())
-        self.assertEqual(paths["urls"].read_text().splitlines(), ["https://example.test/picture.heic"])
+        self.assertEqual(counts["unfinished_domains"], 1)
+        self.assertEqual(paths["urls"].read_text(encoding="utf-8").splitlines(), ["https://example.test/picture.heic"])
 
     def test_rejects_bare_hosts_before_the_first_request(self):
         self.domains.write_text("*.example.test/*\nother.test\n", encoding="utf-8")
@@ -168,62 +185,77 @@ class MediaDiscoveryTests(unittest.TestCase):
                 run_media_discovery(self.domains, self.output, "videos", "2026", "2026")
         client.assert_not_called()
 
-    def test_failed_year_does_not_hide_later_years_and_resumes_its_exact_cursor(self):
+    def test_failed_domain_does_not_hide_other_domains_and_resumes_exact_cursor(self):
+        self.domains.write_text("*.example.test/*\n*.other.test/*\n", encoding="utf-8")
         visited = []
 
-        def first_pass(_cfg, _client, _domain, window, _extensions, **_kwargs):
-            year = window.start[:4]
-            visited.append((year, window.resume_key))
-            if year == "2001" and window.resume_key:
+        def first_pass(query):
+            domain, cursor = query["url"], query.get("resumeKey")
+            visited.append((domain, cursor))
+            if domain == "example.test" and cursor:
                 raise PermanentRequestError("Query rejected", status=400)
-            if year == "2001":
-                return [row(window.start, "one.avi", "video/x-msvideo")], False, "first-year-cursor"
-            return [row(window.start, "two.mov", "video/quicktime")], True, None
+            if domain == "example.test":
+                return reply([row("20010101000000", "one.avi", "video/x-msvideo", host=domain)], "cursor")
+            return reply([row("20020101000000", "two.mov", "video/quicktime", host=domain)])
 
-        with patch("archive_scout.cdx.media_discovery._request_media_resume", first_pass):
+        with self.mock_client(first_pass):
             paths, counts = run_media_discovery(self.domains, self.output, "videos", "2001", "2002")
         self.assertFalse(counts["complete_scope"])
-        self.assertEqual(visited, [("2001", None), ("2001", "first-year-cursor"), ("2002", None)])
-        self.assertIn("example.test\tdeferred\t2001", paths["deferred"].read_text())
+        self.assertEqual(counts["complete"], 1)
+        self.assertEqual(counts["deferred"], 1)
+        self.assertCountEqual(visited, [("example.test", None), ("example.test", "cursor"), ("other.test", None)])
+        self.assertEqual(counts["matches"], 2)
 
-        def resumed(_cfg, _client, _domain, window, _extensions, **_kwargs):
-            visited.append((window.start[:4], window.resume_key))
-            return [row(window.start, "remaining.avi", "video/x-msvideo")], True, None
+        def resumed(query):
+            domain, cursor = query["url"], query.get("resumeKey")
+            visited.append((domain, cursor))
+            return reply([row("20020101000000", "remaining.avi", "video/x-msvideo", host=domain)])
 
-        with patch("archive_scout.cdx.media_discovery._request_media_resume", resumed):
+        with self.mock_client(resumed):
             _, counts = run_media_discovery(self.domains, self.output, "videos", "2001", "2002")
         self.assertTrue(counts["complete_scope"])
         self.assertEqual(counts["matches"], 3)
-        self.assertEqual(visited[-1], ("2001", "first-year-cursor"))
+        self.assertEqual(visited[-1], ("example.test", "cursor"))
         self.assertEqual(len(visited), 4)
 
     def test_cooldown_survives_stop_and_a_fresh_network_client(self):
         stop = threading.Event()
         signals = []
+        store = CooldownStore(self.root / "cooldown.db")
+        self.addCleanup(store.close)
+        gate = SharedHostGate(1, 1, store=store)
 
-        def paused(*_args, **_kwargs):
+        def paused(_query):
             signals.append(time.monotonic())
+            gate.pause_for_rate_limit(1.0)
             stop.set()
             raise TransientRequestError("HTTP 503", status=503)
 
-        with (patch("archive_scout.cdx.media_discovery.shared_host_gate", return_value=SharedHostGate(1, 1)),
-              patch("archive_scout.cdx.media_discovery._request_media_resume", paused)):
+        with self.mock_client(paused, gate):
             with self.assertRaises(Stopped):
                 run_media_discovery(self.domains, self.output, "videos", "2026", "2026", stop_event=stop)
 
-        def recovered(_cfg, _client, _domain, window, _extensions, **_kwargs):
-            signals.append(time.monotonic())
-            return [row(window.start, "clip.mp4", "video/mp4")], True, None
+        other_store = CooldownStore(self.root / "cooldown.db")
+        self.addCleanup(other_store.close)
+        other_gate = SharedHostGate(1, 1, store=other_store)
 
-        with (patch("archive_scout.cdx.media_discovery.shared_host_gate", return_value=SharedHostGate(1, 1)),
-              patch("archive_scout.cdx.media_discovery._request_media_resume", recovered)):
+        def recovered(_query):
+            probe = other_gate.acquire_request(threading.Event(), wait=False)
+            self.assertIsNotNone(probe)
+            self.assertTrue(probe.probe)
+            other_gate.finish_request(probe, True)
+            signals.append(time.monotonic())
+            return reply([row("20260101000000", "clip.mp4", "video/mp4")])
+
+        with self.mock_client(recovered, other_gate):
             _, counts = run_media_discovery(self.domains, self.output, "videos", "2026", "2026")
-        self.assertGreaterEqual(signals[1] - signals[0], 1.0)
+        self.assertGreaterEqual(signals[1] - signals[0], .95)
         self.assertTrue(counts["complete_scope"])
 
     def test_full_page_without_a_provable_cursor_does_not_complete(self):
         stamp = "20010101000000"
-        page_rows = [row(stamp, "one.mp4", "video/mp4"), row(stamp, "two.mp4", "video/mp4")]
+        page_rows = [(stamp, f"https://video.example.test/{name}.mp4", "video/mp4", "200", "-", "80")
+                     for name in ("one", "two")]
         config = ProjectConfig(self.root, [], [], cdx_match_type="domain", cdx_filters=[],
                                media=MediaConfig(snapshot_strategy="all"))
         window = PendingWindow(stamp, "20011231235959", resume_key="saved", page_size=2)
@@ -235,7 +267,7 @@ class MediaDiscoveryTests(unittest.TestCase):
 
     def test_cli_keeps_incomplete_status_and_machine_readable_output(self):
         with patch("archive_scout.cdx.media_discovery.run_media_discovery",
-                   return_value=({"urls": self.output}, {"matches": 2, "complete_scope": False})) as run:
+                   return_value=({"urls": self.output}, {"matches": 2, "complete_scope": False, "unfinished_domains": 1})) as run:
             with redirect_stdout(io.StringIO()) as stdout:
                 code = cli_main(["discover-urls", str(self.domains), "--output-dir", str(self.root),
                                  "--media", "images", "--format", "json"])

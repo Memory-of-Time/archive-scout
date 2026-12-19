@@ -28,7 +28,7 @@ class PhoenixTests(unittest.TestCase):
         self.addCleanup(store.close)
         return rate.SharedHostGate(60, 600, store=store)
 
-    def test_one_probe_across_clients_and_gradual_reopening(self):
+    def test_one_probe_across_clients_and_immediate_reopening(self):
         a, b = self.gate(), self.gate()
         old = b.acquire_request(self.stop)
         a.pause_for_rate_limit()
@@ -39,11 +39,11 @@ class PhoenixTests(unittest.TestCase):
         self.assertTrue(probe.probe)
         self.assertIsNone(b.acquire_request(self.stop, wait=False))
         a.finish_request(probe, True)
-        self.assertEqual(b.dispatch_slots(10), 1)
+        self.assertEqual(b.dispatch_slots(10), 10)
         for _ in range(3):
             b.note_service_response(b.acquire_request(self.stop), 200)
-        self.assertEqual(b.dispatch_slots(10), 2)
-        self.assertEqual(b.pause_for_rate_limit(), 120)
+        self.assertEqual(b.dispatch_slots(10), 10)
+        self.assertEqual(b.pause_for_rate_limit(), 60)
         self.assertEqual(a.dispatch_slots(10), 0)
 
     def test_unexpired_header_survives_restart_and_shorter_signal(self):
@@ -60,9 +60,9 @@ class PhoenixTests(unittest.TestCase):
             self.assertTrue(permit.probe)
             other.finish_request(permit, True)
 
-    def test_no_header_backoff_coalesces_and_caps(self):
+    def test_no_header_backoff_is_fixed(self):
         gate = self.gate()
-        for delay in [60, 120, 240, 480, 600, 600]:
+        for delay in [60] * 6:
             self.assertEqual(gate.pause_for_rate_limit(), delay)
             self.assertEqual(gate.pause_for_rate_limit(), delay)
             self.now += delay
@@ -91,9 +91,9 @@ class PhoenixTests(unittest.TestCase):
         a.pause_for_rate_limit(60)
         self.now += 60
         probe = a.acquire_request(self.stop, wait=False)
-        self.assertEqual(a.replay_service_unavailable(probe, "fixture"), 120)
-        self.assertEqual(b.remaining(), 120)
-        self.now += 120
+        self.assertEqual(a.replay_service_unavailable(probe, "fixture"), 30)
+        self.assertEqual(b.remaining(), 30)
+        self.now += 30
         self.assertTrue(b.acquire_request(self.stop, wait=False).probe)
 
     def test_one_legacy_walk_for_two_targets_and_exact_scope_counts(self):

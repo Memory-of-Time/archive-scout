@@ -169,14 +169,20 @@ class IsolationTests(unittest.TestCase):
             self.assertFalse(destination.exists())
         self.assertEqual(replay("/good")["status"], 200)
         self.assertEqual(destination.read_bytes(), BODY)
-        for path in ("/bare-two", "/bare-three"):
+        # Healthy traffic clears the old failures. A sustained cluster,
+        # rather than three distinct URLs, now opens the shared circuit.
+        client.service_workers = 10
+        self.assertEqual(gate.snapshot()["service_failures"], 0)
+        gate.last_good = time.monotonic() - gate.OUTAGE_AGE - 1
+        for index in range(19):
             with self.assertRaises(Exception) as failed:
-                replay(path)
+                replay(f"/bare-{index}")
             self.assertNotIsInstance(failed.exception, RateLimitDeferred)
+            self.assertFalse(gate.snapshot()["probe_required"])
         with self.assertRaises(RateLimitDeferred):
             replay("/bare-four")
         self.assertEqual(gate.dispatch_slots(20), 0)
-        self.assertIn("across replay requests", gate.snapshot()["reason"])
+        self.assertIn("sustained HTTP 503", gate.snapshot()["reason"])
         gate.blocked_until = time.monotonic() - 1
         with self.assertRaises(RateLimitDeferred):
             replay("/bare-four")

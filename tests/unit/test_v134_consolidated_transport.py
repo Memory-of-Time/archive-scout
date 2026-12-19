@@ -141,28 +141,33 @@ class QualificationTests(unittest.TestCase):
     url='https://web.archive.org/web/20010101000000id_/http://example.test/a'
     def test_confirmed_404_vs_ambiguous_redirect_and_control(self):
         for url,headers,expected in (
-            (self.url,{'x-app-server':'fixture'},True),
+            (self.url,{'x-app-server':'fixture','x-archive-src':'fixture.warc'},True),
+            (self.url,{'x-archive-wayback-runtime-error':'URL not archived'},True),
+            (self.url,{'x-app-server':'fixture'},False),
             (self.url,{},False),
-            (self.url,{'x-app-server':'fixture','Retry-After':'20'},False),
-            ('https://example.test/',{'x-app-server':'fixture'},False),
+            (self.url,{'x-app-server':'fixture','x-archive-src':'fixture.warc','Retry-After':'20'},False),
+            ('https://example.test/',{'x-app-server':'fixture','x-archive-src':'fixture.warc'},False),
         ):
             result=types.SimpleNamespace(final_url=url,headers=headers)
             rejection=_permanent_http_rejection(404,url,headers,b'')
             self.assertEqual(_qualified_missing_replay(result,rejection),expected)
 
-    def test_one_credit_logical_turn_and_probe_not_credit(self):
+    def test_one_credit_per_logical_turn(self):
         # Exercise actual client recovery methods without making requests.
         client=HttpClient.__new__(HttpClient)
         client.host_gate=SharedHostGate()
-        client.host_gate._ramp=1
+        client.host_gate.service_failures = 3
         turn=ReplayTurn(20)
         turn.recovery_permit=client.host_gate.acquire_request(threading.Event(),wait=False)
         token=replay_turn.set(turn)
         try:
+            client.note_validated_replay({'status':200,'final_url':self.url})
+            self.assertEqual(client.host_gate.service_failures, 0)
+            self.assertTrue(turn.recovery_credited)
+            client.host_gate.service_failures = 2
             for _ in range(10):
                 client.note_validated_replay({'status':200,'final_url':self.url})
-            self.assertEqual(client.host_gate._ramp,2)
-            self.assertTrue(turn.recovery_credited)
+            self.assertEqual(client.host_gate.service_failures, 2)
         finally:
             replay_turn.reset(token)
 

@@ -226,30 +226,39 @@ class RepositoryIntegrationTests(unittest.TestCase):
         self.assertEqual([r['id'] for r in rows], [old])
 
     def test_capture_provenance_and_url_projection(self):
-        from archive_scout.cdx.media_discovery import SCHEMA, _commit_page, _write_reports
-        from archive_scout.cdx.indexer import decode_plan
-        db = sqlite3.connect(':memory:')
+        # v1.4 stores page checkpoints and emits candidate URL lines, not a
+        # capture-level TSV or global deduplication table.
+        import json
+        from unittest.mock import Mock
+        from archive_scout.cdx.media_pages import FIELDS, collect
+        from archive_scout.cdx.media_stream import Stream
+
+        db = sqlite3.connect(self.root / 'discovery.db')
         self.addCleanup(db.close)
-        db.executescript(SCHEMA)
-        start, end = '20010101000000', '20011231235959'
-        db.execute("INSERT INTO domains(id,domain) VALUES(1,'example.test')")
-        db.execute('INSERT INTO jobs(domain_id,year) VALUES(1,2001)')
-        db.commit()
-        plan = decode_plan(None, [(start,end)])
-        url = 'http://example.test/video.wmv'
-        versions = {(STAMP,url,'video/x-ms-wmv','200',cdx(b'first'),'123'),
-                    ('20010203040506',url,'video/x-ms-wmv','200',cdx(b'second'),'456')}
-        self.assertEqual(_commit_page(db, 1, 2001, 2001, True, plan, (True,None,0,versions)), (1, True))
-        paths = {key:self.root/name for key,name in [('urls','urls.txt'),('captures','captures.tsv'),
-                 ('deferred','deferred.tsv'),('summary','summary.json')]}
-        counts = _write_reports(db, paths)
-        self.assertEqual(counts['capture_observations'], 2)
-        self.assertEqual(counts['matches'], 1)
-        self.assertFalse(counts['exhaustive_video_coverage_verified'])
-        self.assertEqual(paths['urls'].read_text().splitlines(), [url])
-        with paths['captures'].open(encoding='utf-8', newline='') as stream:
-            records = list(csv.DictReader(stream, delimiter='\t'))
-        self.assertEqual({r['digest'] for r in records}, {cdx(b'first'),cdx(b'second')})
+        path = self.root / 'indexed_urls.txt'
+        stream = Stream(db, path, 'scope')
+        self.addCleanup(stream.close)
+        with db:
+            db.execute("INSERT INTO domains(domain) VALUES('example.test')")
+        url = 'http://example.test/video%2eWMV?name=A'
+        variant = 'http://example.test/video%2eWMV?name=a'
+        client = Mock()
+        pages = [
+            [FIELDS, ['key', STAMP, url, 'text/plain', '200'], [], ['next']],
+            [FIELDS, ['key', '20010203040506', url, 'video/x-ms-wmv', '200'],
+             ['key', '20010203040506', variant, 'video/x-ms-wmv', '200']],
+        ]
+        client.get.side_effect = [
+            {'status': 200, 'data': json.dumps(page).encode('utf-8')} for page in pages
+        ]
+        for _ in pages:
+            job = db.execute("SELECT * FROM domains").fetchone()
+            changes, data = collect(client, job, '20010101000000', '20011231235959', 'videos', None)
+            stream.commit(job, changes, data)
+        job = db.execute("SELECT * FROM domains").fetchone()
+        self.assertEqual((job['records'], job['lines'], job['state'], job['cursor']), (3, 2, 'done', ''))
+        self.assertEqual(stream.check(), len(path.read_bytes()))
+        self.assertEqual(path.read_bytes(), (url + '\n' + variant + '\n').encode('utf-8'))
 
     def test_all_native_backends_publish_nested_entity(self):
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer

@@ -1,5 +1,4 @@
-"""Deterministic cooldown/ramp regressions, including durable CAS races."""
-import os
+"""Deterministic fixed cooldown regressions and durable cross-process races."""
 import sqlite3
 import tempfile
 import threading
@@ -13,8 +12,10 @@ from archive_scout.downloads.cooldown import BARE_503_REASON, CooldownStore
 
 class Clock:
     now = 1000.0
+
     def monotonic(self):
         return self.now
+
     def time(self):
         return 1_800_000_000 + self.now
 
@@ -22,12 +23,9 @@ class Clock:
 class ConsolidatedGateTests(unittest.TestCase):
     def setUp(self):
         self.clock = Clock()
-        self.fake = patch.object(rate, 'time', self.clock)
-        self.fake.start()
-        self.addCleanup(self.fake.stop)
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.path = Path(self.tmp.name)/'cooldown.sqlite3'
+        self.enterContext(patch.object(rate, 'time', self.clock))
+        self.tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.path = Path(self.tmp) / 'cooldown.sqlite3'
         self.stop = threading.Event()
         self.gate = self.new_gate()
 
@@ -38,161 +36,144 @@ class ConsolidatedGateTests(unittest.TestCase):
 
     def trip(self, g=None):
         g = g or self.gate
+        self.clock.now += g.OUTAGE_AGE + 1
         p = g.acquire_request(self.stop, wait=False)
-        for n in range(3):
-            result = g.replay_service_unavailable(p, str(n))
-        return round(result)
+        self.assertIsNotNone(p)
+        for n in range(19):
+            self.assertEqual(g.replay_service_unavailable(p, str(n)), 0)
+        return round(g.replay_service_unavailable(p, '19'))
 
     def recover(self, g=None):
         g = g or self.gate
-        self.clock.now += g.remaining()+.01
+        self.clock.now += g.remaining() + .01
         p = g.acquire_request(self.stop, wait=False)
+        self.assertIsNotNone(p)
         self.assertTrue(p.probe)
         g.note_response_headers(p, 200)
         g.finish_request(p, True)
         return p
 
-    def successes(self, n, status=200, g=None, step=1.0):
-        g = g or self.gate
-        for _ in range(n):
-            self.clock.now += step
-            p = g.acquire_request(self.stop, wait=False)
-            self.assertIsNotNone(p)
-            g.note_response_headers(p, status)
-            g.note_service_response(p, status)
-
-    def level(self, n):
-        for i in range(n):
-            self.trip()
-            self.recover()
-
-    def test_sustained_clean_decay_one_level_and_rollback(self):
-        self.level(4)
-        generation = self.gate.generation
-        self.successes(self.gate.DECAY_SUCCESSES-1)
-        self.assertEqual(self.gate.incidents, 4)
-        self.successes(1)
-        self.assertEqual(self.gate.store.read()[1], 3)
-        self.assertEqual(self.gate.generation, generation)
-        self.assertEqual(self.gate.dispatch_slots(10), 10)
-        self.assertEqual(self.gate.snapshot()['throttle_level_decays'], 1)
-        with patch.dict(os.environ, {'ARCHIVE_SCOUT_503_DECAY':'0'}):
-            self.successes(90)
-        self.assertEqual(self.gate.incidents, 3)
-        self.assertEqual(self.trip(), 480)
-
-    def test_bursts_and_window_bound_and_min_duration(self):
-        self.level(4)
-        self.successes(80, step=.01)
-        self.assertEqual(self.gate.incidents, 4)
-        self.clock.now += 121
-        self.successes(self.gate.DECAY_SUCCESSES-1)
-        self.assertEqual(self.gate.incidents, 4)
-        # 4 disqualifying bare 503s separated by 2xx header votes.
-        for n in range(4):
-            p = self.gate.acquire_request(self.stop, wait=False)
-            self.gate.replay_service_unavailable(p, str(n))
-            self.gate.note_response_headers(p, 200)
-        self.successes(10)
-        self.assertEqual(self.gate.incidents, 4)
-
-    def test_404_ramp_not_decay_raw_header_no_credit(self):
-        self.level(4)
-        g=self.gate
-        p = g.acquire_request(self.stop, wait=False)
-        for _ in range(100):
-            g.note_response_headers(p, 200)
-        self.assertEqual(g.dispatch_slots(10), 1)
-        self.successes(100, status=404)
+    def test_sustained_cluster_and_immediate_reopening(self):
+        g = self.gate
+        self.assertEqual(self.trip(), 30)
+        self.assertEqual(g.dispatch_slots(10), 0)
+        p = self.recover()
+        self.assertTrue(g.permit_is_current(p))
         self.assertEqual(g.dispatch_slots(10), 10)
-        self.assertEqual(g.incidents, 4)
-        self.assertEqual(g.snapshot()['throttle_level_decays'], 0)
+        self.assertEqual(g.snapshot()['service_failures'], 0)
+        self.assertEqual(self.trip(), 30)
+        self.assertFalse(g.permit_is_current(p))
 
-    def test_probe_stale_and_nonqualifying_status(self):
-        self.level(3)
-        p = rate.HostPermit(self.gate.generation-1)
-        pr = rate.HostPermit(self.gate.generation, True)
-        for _ in range(100):
-            self.gate.note_service_response(p, 200)
-            self.gate.note_service_response(pr, 200)
-        for status in (302,403,429,500,503):
-            self.successes(5,status)
-        self.assertEqual(self.gate.incidents,3)
-        self.assertEqual(self.gate.dispatch_slots(10),1)
+    def test_failure_bursts_require_minimum_outage_age(self):
+        g = self.gate
+        p = g.acquire_request(self.stop, wait=False)
+        for i in range(80):
+            self.assertEqual(g.replay_service_unavailable(p, str(i)), 0)
+        self.clock.now += g.OUTAGE_AGE - 1
+        self.assertEqual(g.replay_service_unavailable(p, 'early'), 0)
+        self.clock.now += 1
+        self.assertEqual(g.replay_service_unavailable(p, 'sustained'), 30)
+
+    def test_healthy_headers_and_attributed_404_clear_failure_streak(self):
+        g = self.gate
+        p = g.acquire_request(self.stop, wait=False)
+        for status, observer in ((200, g.note_response_headers),
+                                 (404, g.note_service_response)):
+            self.clock.now += 61
+            for i in range(19):
+                self.assertEqual(g.replay_service_unavailable(p, str(i)), 0)
+            observer(p, status)
+            self.assertEqual(g.snapshot()['service_failures'], 0)
+            self.assertEqual(g.snapshot()['seconds_since_good'], 0)
+            self.assertEqual(g.dispatch_slots(10), 10)
+
+    def test_stale_and_nonqualifying_status_cannot_clear_failure_streak(self):
+        g = self.gate
+        g.pause_for_rate_limit(30)
+        self.recover()
+        p = g.acquire_request(self.stop, wait=False)
+        self.clock.now += 61
+        for i in range(19):
+            g.replay_service_unavailable(p, str(i))
+        g.note_service_response(rate.HostPermit(g.generation - 1), 200)
+        for status in (302, 403, 429, 500, 503):
+            g.note_service_response(p, status)
+        self.assertEqual(g.snapshot()['service_failures'], 19)
+        self.assertEqual(g.replay_service_unavailable(p, 'last'), 30)
 
     def test_hard_lineage_and_deadline_survive_bare_control(self):
-        self.level(3)
-        self.gate.pause_for_rate_limit(1200, 'HTTP 429')
+        g = self.gate
+        g.pause_for_rate_limit(1200, 'HTTP 429')
         self.clock.now += 10
-        self.gate.pause_for_rate_limit(reason=BARE_503_REASON)
-        self.assertEqual(round(self.gate.remaining()),1190)
-        self.recover()
-        level=self.gate.incidents
-        self.successes(100)
-        self.assertEqual(self.gate.incidents,level)
-        self.trip()
-        self.recover()
-        level=self.gate.incidents
-        self.successes(100)
-        self.assertEqual(self.gate.incidents,level)
+        g.pause_for_rate_limit(30, 'sustained HTTP 503')
+        self.assertEqual(round(g.remaining()), 1190)
+        other = self.new_gate()
+        self.assertEqual(round(other.remaining()), 1190)
+        self.assertEqual(other.snapshot()['reason'], 'HTTP 429')
+        self.recover(other)
+        self.assertEqual(g.dispatch_slots(10), 10)
+        self.assertEqual(self.trip(), 30)
 
-    def test_foreign_level_only_change_preserves_ramp_and_fences_evidence(self):
-        self.level(4)
-        other=self.new_gate()
-        self.successes(20,g=other)
-        old_generation=other.generation
-        old_ramp=other._ramp
-        self.successes(self.gate.DECAY_SUCCESSES)
-        self.assertEqual(other.dispatch_slots(10), min(10,1+old_ramp//4))
-        self.assertEqual(other.generation,old_generation)
-        self.assertEqual(other._decay_successes,0)
-        self.assertEqual(other.incidents,3)
+    def test_new_owner_sees_pause_and_recovery(self):
+        a = self.gate
+        old = a.acquire_request(self.stop, wait=False)
+        b = self.new_gate()
+        self.assertEqual(self.trip(b), 30)
+        self.assertFalse(a.permit_is_current(old))
+        self.assertEqual(a.dispatch_slots(10), 0)
+        self.recover(b)
+        self.assertEqual(a.dispatch_slots(10), 10)
+        self.assertFalse(a.permit_is_current(old))
 
     def test_cas_active_lease_and_intervening_incident(self):
-        self.level(4)
-        g=self.gate
-        stale=g.store.read()
-        other=self.new_gate()
-        self.assertTrue(other.store.decay(stale))
-        self.assertFalse(g.store.decay(stale))
-        g.dispatch_slots(10)
-        old=g.store.read()
-        self.trip(other)
-        active=other.store.read()
-        self.assertFalse(g.store.decay(old))
-        self.assertEqual(g.store.read(),active)
-        self.clock.now += other.remaining()+.01
-        p=other.acquire_request(self.stop,wait=False)
-        lease=other.store.read()
-        self.assertFalse(g.store.decay(lease))
-        self.assertEqual(g.store.read(),lease)
-        other.finish_request(p,True)
-        self.assertFalse(g.store.decay(old))
+        a, b = self.gate, self.new_gate()
+        self.trip(a)
+        self.clock.now += a.remaining() + .01
+        p = a.acquire_request(self.stop, wait=False)
+        self.assertTrue(p.probe)
+        self.assertIsNone(b.acquire_request(self.stop, wait=False))
+        self.clock.now += 1
+        b.pause_for_rate_limit(400, 'HTTP 429')
+        active = b.store.read()
+        a.finish_request(p, True)
+        self.assertEqual(a.store.read(), active)
+        self.assertEqual(round(a.remaining()), 400)
+        self.recover(b)
+        self.assertEqual(a.dispatch_slots(10), 10)
 
     def test_missed_recovery_epoch_invalidates_old_permit(self):
-        self.level(3)
-        a=self.gate
-        p=a.acquire_request(self.stop,wait=False)
-        other=self.new_gate()
-        self.trip(other)
-        self.recover(other)
+        a = self.gate
+        p = a.acquire_request(self.stop, wait=False)
+        b = self.new_gate()
+        self.trip(b)
+        self.recover(b)
         self.assertFalse(a.permit_is_current(p))
-        self.assertEqual(a.dispatch_slots(10),1)
+        self.assertEqual(a.dispatch_slots(10), 10)
 
-    def test_decay_write_failure_is_conservative(self):
-        self.level(4)
-        with patch.object(self.gate.store,'decay',side_effect=sqlite3.OperationalError('locked')):
-            self.successes(self.gate.DECAY_SUCCESSES)
-        self.assertEqual(self.gate.store.read()[1],4)
-        self.assertEqual(self.gate.snapshot()['cooldown_decay_write_failures'],1)
+    def test_pause_write_failure_is_conservative(self):
+        g = self.gate
+        p = g.acquire_request(self.stop, wait=False)
+        with patch.object(g.store, 'pause', side_effect=sqlite3.OperationalError('locked')):
+            with self.assertRaises(sqlite3.OperationalError):
+                g.pause_for_rate_limit(90)
+        self.assertFalse(g.permit_is_current(p))
+        self.assertEqual(round(g.remaining()), 90)
+        self.assertEqual(g.dispatch_slots(10), 0)
+        self.assertEqual(g.snapshot()['cooldown_persistence_failures'], 1)
+        self.assertTrue(g.snapshot()['cooldown_persistence_unconfirmed'])
 
-    def test_sustained_outage_keeps_existing_escalation(self):
-        waits=[]
+    def test_sustained_outage_uses_fixed_pause_even_after_failed_probe(self):
+        g = self.gate
         for _ in range(6):
-            waits.append(self.trip())
+            self.assertEqual(self.trip(), 30)
+            self.clock.now += g.remaining() + .01
+            p = g.acquire_request(self.stop, wait=False)
+            self.assertTrue(p.probe)
+            g.finish_request(p, False)
+            self.assertEqual(round(g.remaining()), 30)
             self.recover()
-        self.assertEqual(waits,[60,120,240,480,600,600])
+            self.assertEqual(g.dispatch_slots(10), 10)
 
 
-if __name__=='__main__':
+if __name__ == '__main__':
     unittest.main()
