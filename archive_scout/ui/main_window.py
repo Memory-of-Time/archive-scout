@@ -2024,15 +2024,9 @@ class ArchiveScoutApp(tk.Tk):
     def run_discovery_worker(self, source, root, media_kind, start, end):
         from ..cdx.media_discovery import run_media_discovery
         from ..operations import OperationPaths
-        def progress(event):
-            snapshot = event.detail.get("media_snapshot")
-            if snapshot is not None:
-                # Whole immutable snapshot exchanged between the worker and UI.
-                self._media_discovery_snapshot = snapshot
-            self.on_engine_event(event)
         try:
             paths, counts = run_media_discovery(source, root / "reports" / "domain-media-index", media_kind,
-                start, end, stop_event=self.stop_event, callback=progress)
+                start, end, stop_event=self.stop_event, callback=self.on_engine_event)
             message = f"{counts['matches']:,} {media_kind} candidate lines written.\n\n{paths['urls']}"
             if counts["complete_scope"]:
                 self.events.put(("complete", OperationPaths(paths, message=message)))
@@ -2072,6 +2066,13 @@ class ArchiveScoutApp(tk.Tk):
             self.events.put(("error", traceback.format_exc()))
 
     def on_engine_event(self, event: ProgressEvent) -> None:
+        # Keep the latest committed media snapshot independently of display
+        # filters and progress-event coalescing. The worker replaces the whole
+        # dictionary, and the manual report action reads that same snapshot.
+        if event.stage == "discovery" and event.detail:
+            snapshot = event.detail.get("media_snapshot")
+            if snapshot is not None:
+                self._media_discovery_snapshot = snapshot
         if not self.events.display_engine_event(event):
             return
         # Routine download counters are presentation-only, coalesced in one slot.

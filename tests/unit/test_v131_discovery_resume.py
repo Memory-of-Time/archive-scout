@@ -131,6 +131,24 @@ class DiscoveryTests(unittest.TestCase):
         )
 
 
+    def test_discovery_snapshot_survives_display_filtering(self):
+        from archive_scout.events import ProgressEvent
+        from archive_scout.ui.main_window import ArchiveScoutApp
+
+        app = MagicMock()
+        app.events.display_engine_event.return_value = False
+        first = {"records": 5, "committed_offset": 40}
+        newest = {"records": 15, "committed_offset": 90}
+        for snapshot in (first, newest):
+            event = ProgressEvent("discovery", "Indexing", detail={"media_snapshot": snapshot})
+            ArchiveScoutApp.on_engine_event(app, event)
+            self.assertIs(app._media_discovery_snapshot, snapshot)
+        # A normal progress message must not erase retained media counters.
+        ArchiveScoutApp.on_engine_event(app, ProgressEvent("discovery", "Preparing"))
+        self.assertIs(app._media_discovery_snapshot, newest)
+        app.events.put_progress.assert_not_called()
+
+
 class AcquisitionTests(unittest.TestCase):
     def test_first_window_is_ready_before_rest_of_inventory_is_classified(self):
         from archive_scout.cdx.parameters import cdx_query_signature
