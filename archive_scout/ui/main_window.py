@@ -67,7 +67,7 @@ MODE_HELP = {
     "all": "Queries CDX, downloads pending text captures, scans only the keyword set marked Use in next scan, and writes reports.",
     "external_media_after_scan": "Indexes the site, downloads and scans all selected text pages, then indexes only external media URLs found in those saved pages and downloads them after discovery finishes.",
     "index": "Queries CDX and stores capture metadata without downloading pages.",
-    "discover_urls": "Indexes image or video URLs for each year in a domain list. The report contains one original URL per line.",
+    "discover_urls": "Indexes image or video URLs over the full selected date range in a domain list. The report contains one original URL per line.",
     "download_only": "Indexes and saves text captures without scanning, keyword requirements or scan reports; optionally downloads supplemental media.",
     "retry_download_errors": "Retries unresolved text acquisition failures without creating scan jobs or scanning.",
     "download": "Downloads pending text captures and scans them with the keyword set marked Use in next scan.",
@@ -175,6 +175,8 @@ class ArchiveScoutApp(tk.Tk):
         self.stop_event = threading.Event()
         self.worker_thread: threading.Thread | None = None
         self.active_run_config: ProjectConfig | None = None
+        self._media_discovery_active = False
+        self._media_discovery_snapshot = None
         self.report_worker_thread: threading.Thread | None = None
         self.last_paths: dict[str, Path] = {}
         self.keyword_sets: list[dict] = []
@@ -2002,6 +2004,8 @@ class ArchiveScoutApp(tk.Tk):
         self.stop_button.configure(state="normal")
         self.log(f"Starting {mode} in {config.output_dir}")
         self.active_run_config = config
+        self._media_discovery_active = discovery is not None
+        self._media_discovery_snapshot = None
         target = self.run_discovery_worker if discovery else self.run_worker
         self.worker_thread = threading.Thread(target=target, args=discovery or (config, mode), daemon=True)
         self.worker_thread.start()
@@ -2020,16 +2024,24 @@ class ArchiveScoutApp(tk.Tk):
     def run_discovery_worker(self, source, root, media_kind, start, end):
         from ..cdx.media_discovery import run_media_discovery
         from ..operations import OperationPaths
+        def progress(event):
+            snapshot = event.detail.get("media_snapshot")
+            if snapshot is not None:
+                # Whole immutable snapshot exchanged between the worker and UI.
+                self._media_discovery_snapshot = snapshot
+            self.on_engine_event(event)
         try:
             paths, counts = run_media_discovery(source, root / "reports" / "domain-media-index", media_kind,
-                start, end, stop_event=self.stop_event, callback=self.on_engine_event)
+                start, end, stop_event=self.stop_event, callback=progress)
             message = f"{counts['matches']:,} {media_kind} candidate lines written.\n\n{paths['urls']}"
             if counts["complete_scope"]:
                 self.events.put(("complete", OperationPaths(paths, message=message)))
             else:
                 self.events.put(("incomplete_result", {
-                    "message": message + f"\n\n{counts['unfinished_domains']:,} domains unfinished. {counts.get('first_unresolved', '')}",
-                    "paths": dict(paths),
+                    "message": message + f"\n\n{counts['unfinished_domains']:,} domains unfinished. "
+                    f"{counts.get('blocked', 0):,} policy-blocked. {counts.get('first_unresolved', '')}",
+                    "paths": dict(paths), "media_discovery": True,
+                    "resume_available": bool(counts.get("pending", 0) or counts.get("deferred", 0)),
                 }))
         except Stopped:
             self.events.put(("stopped", None))
@@ -2104,6 +2116,8 @@ class ArchiveScoutApp(tk.Tk):
                         continue
                     self.status_var.set(event.message)
                     if event.current is not None and event.total:
+                        if event.stage == "discovery":
+                            self.progress.stop()
                         self.progress.configure(mode="determinate")
                         self.progress_var.set(event.current / event.total * 100)
                     else:
@@ -2120,21 +2134,28 @@ class ArchiveScoutApp(tk.Tk):
                     self.progress_var.set(100)
                     self.status_var.set("Complete")
                     outcome_message = getattr(payload, 'message', '') or 'The run is complete.'
-                    self.log(outcome_message + " Reports are ready.")
+                    media_discovery = getattr(self, "_media_discovery_active", False)
+                    self.log(outcome_message + (" URL inventory is ready." if media_discovery else " Reports are ready."))
                     self.finish_run()
-                    self.refresh_history()
-                    self.refresh_results()
-                    self.refresh_errors()
+                    if not media_discovery:
+                        self.refresh_history()
+                        self.refresh_results()
+                        self.refresh_errors()
                     messagebox.showinfo(APP_NAME, outcome_message)
                 elif kind == "incomplete_result":
                     self.last_paths = payload["paths"]
                     self.progress.stop()
-                    self.status_var.set("Incomplete: resumable work remains")
-                    self.log("Reports written, but requested work is incomplete: " + payload["message"])
+                    media_discovery = payload.get("media_discovery", False)
+                    self.status_var.set("Incomplete: policy exclusions" if media_discovery and not payload.get("resume_available")
+                                        else "Incomplete: resumable work remains")
+                    self.log(("URL inventory incomplete: " if media_discovery else "Reports written, but requested work is incomplete: ") + payload["message"])
                     self.finish_run()
-                    self.refresh_history()
-                    self.refresh_errors()
-                    messagebox.showwarning(APP_NAME, payload['message'] + "\n\nReports were written; unfinished checkpoints are retained.")
+                    if not media_discovery:
+                        self.refresh_history()
+                        self.refresh_errors()
+                    messagebox.showwarning(APP_NAME, payload['message'] +
+                        ("\n\nCommitted URL inventory and checkpoints retained." if media_discovery
+                         else "\n\nReports were written; unfinished checkpoints are retained."))
                 elif kind == "manual_report_done":
                     self.write_report_now_button.configure(state="normal")
                     self.report_worker_thread = None
@@ -2215,6 +2236,7 @@ class ArchiveScoutApp(tk.Tk):
             return
         self.worker_thread = None
         self.active_run_config = None
+        self._media_discovery_active = False
         self.start_button.configure(state="normal")
         if hasattr(self, "ai_start_button"):
             self.ai_start_button.configure(state="normal")
@@ -2863,6 +2885,24 @@ class ArchiveScoutApp(tk.Tk):
         if self.report_worker_thread and self.report_worker_thread.is_alive():
             self.log("A report export is already running for this project.")
             return
+        if getattr(self, "_media_discovery_active", False) and scan_id is None:
+            snapshot = self._media_discovery_snapshot
+            if snapshot is None:
+                messagebox.showinfo(APP_NAME, "The media scope is being prepared. Try again after the first progress update.")
+                return
+            self.write_report_now_button.configure(state="disabled")
+
+            def media_report_worker():
+                try:
+                    from ..cdx.media_discovery import write_media_snapshot
+                    path = write_media_snapshot(snapshot)
+                    self.events.put(("manual_report_done", str(path)))
+                except Exception as exc:
+                    self.events.put(("manual_report_error", f"{type(exc).__name__}: {exc}"))
+
+            self.report_worker_thread = threading.Thread(target=media_report_worker, daemon=True)
+            self.report_worker_thread.start()
+            return
         try:
             # The active operation owns the path; an edited UI field cannot
             # accidentally point an in-flight export at another project.
@@ -3390,7 +3430,10 @@ class ArchiveScoutApp(tk.Tk):
         """
         tracker = self.__dict__.get("_eta_tracker")
         if tracker is not None:
-            tracker.observe(event)
+            # Domains vary by orders of magnitude in row count. Avoid projecting
+            # completion time from the raw completed-domain percentage.
+            tracker.observe(replace(event, current=None, total=None)
+                            if event.detail.get("media_snapshot") else event)
             ArchiveScoutApp._refresh_eta_display(self)
 
     def _eta_settings_changed(self) -> None:

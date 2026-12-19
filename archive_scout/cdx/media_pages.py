@@ -6,11 +6,14 @@ from functools import lru_cache
 import hashlib
 import json
 import re
-from urllib.parse import urlencode, urlsplit
+import time
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from ..constants import CDX_URL
 from ..domains import canonical_host
-from .client import MalformedCDXResponse, decode_cdx_encoded_body
+from ..network.transports import RedirectPolicyError
+from .client import (HttpClient, MalformedCDXResponse, DecodedByteBudgetExceeded,
+                     decode_cdx_encoded_body)
 from .media_formats import matches_media
 
 FIELDS = ["urlkey", "timestamp", "original", "mimetype", "statuscode"]
@@ -33,7 +36,19 @@ def _host(name):
     return canonical_host(name) if len(name) <= 253 else ""
 
 
-def request(client, domain, start, end, *, width=None, page=None, cursor="", limit=LIMIT):
+def same_query(expected, actual):
+    """Allow parameter reordering, but no loss of metadata scope or mode."""
+    try:
+        a, b = urlsplit(expected), urlsplit(actual)
+        return ((a.scheme, a.netloc, a.path) == (b.scheme, b.netloc, b.path)
+                and not b.fragment
+                and sorted(parse_qsl(a.query, keep_blank_values=True))
+                == sorted(parse_qsl(b.query, keep_blank_values=True)))
+    except (ValueError, TypeError):
+        return False
+
+
+def request(client, domain, start, end, *, width=None, page=None, cursor="", limit=LIMIT, stats=None, allow_redirects=True):
     params = dict(url=domain, matchType="domain", output="json", fl=",".join(FIELDS),
                   to=end, **{"from": start})
     if width is None:
@@ -47,13 +62,40 @@ def request(client, domain, start, end, *, width=None, page=None, cursor="", lim
             params["showNumPages"] = "true"
         else:
             params["page"] = page
-    reply = client.get(CDX_URL + "?" + urlencode(params), PAGE_BYTES, "application/json")
+    url = CDX_URL + "?" + urlencode(params)
+
+    def validate_redirect(source, destination):
+        if not allow_redirects or source == destination or not same_query(url, destination):
+            raise RedirectPolicyError(source, destination, "media_index_scope_changed")
+
+    # Real transports must reject unsafe destinations before contacting them.
+    # Preserve the small get() protocol used by existing fixture clients.
+    options = {"redirect_validator": validate_redirect} if isinstance(client, HttpClient) else {}
+    before = time.monotonic()
+    try:
+        reply = client.get(url, PAGE_BYTES, "application/json", **options)
+    except RedirectPolicyError:
+        raise MalformedCDXResponse("CDX redirect changed metadata scope") from None
+    finally:
+        if stats is not None:
+            stats["request_seconds"] = time.monotonic() - before
+    before = time.monotonic()
+    if stats is not None and isinstance(reply.get("elapsed"), (int, float)):
+        stats["transport_seconds"] = reply["elapsed"]
+    if "final_url" in reply:
+        require(same_query(url, reply["final_url"]), "CDX effective URL changed metadata scope")
     require(reply["status"] == 200, "CDX did not return HTTP 200")
     body = decode_cdx_encoded_body(reply["data"], PAGE_BYTES)
-    require(0 < len(body) <= PAGE_BYTES, "CDX response empty or over budget")
+    if len(body) > PAGE_BYTES:
+        raise DecodedByteBudgetExceeded("CDX response exceeded decoded byte budget")
+    require(bool(body), "CDX response empty")
+    if stats is not None:
+        stats["decoded_bytes"] = len(body)
     if width and page is None:
         raw = bytes(body).strip()
         require(re.fullmatch(rb"(?:0|[1-9][0-9]{0,11})", raw), "Invalid page count")
+        if stats is not None:
+            stats["validation_seconds"] = time.monotonic() - before
         return int(raw)
     try:
         rows = json.loads(body.decode("utf-8"))
@@ -98,6 +140,8 @@ def request(client, domain, start, end, *, width=None, page=None, cursor="", lim
         require(previous is None or (key, ts) >= previous, "Unordered CDX rows")
         require(status in ("", "-") or re.fullmatch(r"[0-9]{3}", status), "Invalid status")
         previous = key, ts
+    if stats is not None:
+        stats["validation_seconds"] = time.monotonic() - before
     return rows, token
 
 
@@ -108,10 +152,11 @@ def check_width(fetch, width):
     pages = (blocks + width - 1) // width
     require(fetch(width, None) == pages, "Server did not honor requested page size")
     previous = None
-    ties = 0
+    ties = nonempty = 0
     for index in range(pages):
         wide, token = fetch(width, index)
-        require(wide and not token, "Empty or incomplete comparison is inconclusive")
+        require(not token, "Incomplete comparison is inconclusive")
+        nonempty += bool(wide)
         offset = 0
         for block in range(index * width, min(blocks, (index + 1) * width)):
             narrow, token = fetch(1, block)
@@ -124,10 +169,11 @@ def check_width(fetch, width):
             require(previous is None or pair >= previous, "Order changed across pages")
             ties += pair == previous
             previous = pair
+    require(nonempty >= 2, "Need at least two nonempty numbered pages")
     return {"width": width, "blocks": blocks, "pages": pages, "ties": ties}
 
 
-def collect(client, job, start, end, kind, width):
+def collect(client, job, start, end, kind, width, metrics=None):
     domain = job["domain"]
     if width and job["blocks"] is None:
         blocks = request(client, domain, start, end, width=1)
@@ -142,13 +188,16 @@ def collect(client, job, start, end, kind, width):
         return {"blocks": blocks, "state": "pending" if blocks else "done"}, b""
     if width:
         require(job["pos"] % width == 0 and job["pos"] < job["blocks"], "Obsolete page width")
+    stats = metrics if metrics is not None else {}
     rows, token = request(client, domain, start, end, width=width,
-                          page=job["pos"] // width if width else None, cursor=job["cursor"], limit=job["page_limit"])
+                          page=job["pos"] // width if width else None, cursor=job["cursor"], limit=job["page_limit"],
+                          stats=stats)
     if width and not rows:
         require(job["blocks"] <= width and not job["pos"], "Unconfirmed empty numbered span")
         # Nonzero shard counts can include records outside the date interval.
         check, continuation = request(client, domain, start, end)
         require(not check and not continuation, "Empty numbered page disagrees with native query")
+    before = time.monotonic()
     fingerprint = hashlib.sha256()
     previous = (job["last_key"], job["last_ts"])
     seen = set(json.loads(job["carry"]))
@@ -192,7 +241,19 @@ def collect(client, job, start, end, kind, width):
         anchor = ""
         seen.clear()
         previous = ("", "")
+    # ResumeKey is kept opaque and unchanged. Restore only toward the
+    # established default, after two full small responses with a continuation.
+    limit = job["page_limit"]
+    healthy = 0
+    if (not width and token and limit < LIMIT and len(rows) == limit
+            and stats.get("decoded_bytes", PAGE_BYTES) <= PAGE_BYTES // 4):
+        healthy = (job["healthy_pages"] if "healthy_pages" in job.keys() else 0) + 1
+        if healthy >= 2:
+            limit = min(LIMIT, limit * 2)
+            healthy = 0
+    stats["classification_seconds"] = time.monotonic() - before
     return dict(pos=pos, cursor=token, last_key=previous[0], last_ts=previous[1],
+                page_limit=limit, healthy_pages=healthy,
                 anchor=anchor, stride=stride, travelled=travelled,
                 carry=json.dumps(sorted(seen)), digest=digest, lines=job["lines"] + lines,
                 records=job["records"] + len(rows), overflow=job["overflow"] + overflow,

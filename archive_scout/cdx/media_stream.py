@@ -11,6 +11,11 @@ import time
 from .discovery import INPUT_SCHEMA
 from .media_pages import PAGE_BYTES
 
+# Predicates are shared with the scheduler so SQLite can prove partial-index use.
+RETRY = "state='pending' AND (failures>0 OR reason<>'')"
+FRESH = "state='pending' AND failures=0 AND reason='' AND pos=0 AND cursor='' AND blocks IS NULL"
+CONTINUATION = "state='pending' AND failures=0 AND reason='' AND (pos<>0 OR cursor<>'' OR blocks IS NOT NULL)"
+
 SCHEMA = INPUT_SCHEMA + """
 CREATE TABLE IF NOT EXISTS domains(
     id INTEGER PRIMARY KEY, domain TEXT UNIQUE NOT NULL,
@@ -23,6 +28,9 @@ CREATE TABLE IF NOT EXISTS domains(
     lines INTEGER NOT NULL DEFAULT 0, records INTEGER NOT NULL DEFAULT 0, overflow INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS media_ready ON domains(state,due,id);
+CREATE INDEX IF NOT EXISTS media_fresh_ready ON domains(due,id) WHERE """ + FRESH + """;
+CREATE INDEX IF NOT EXISTS media_cont_ready ON domains(due,id) WHERE """ + CONTINUATION + """;
+CREATE INDEX IF NOT EXISTS media_retry_ready ON domains(due,id) WHERE """ + RETRY + """;
 CREATE TABLE IF NOT EXISTS stream(
     id INTEGER PRIMARY KEY CHECK(id=1), scope TEXT NOT NULL, identity TEXT NOT NULL,
     offset INTEGER NOT NULL, tail TEXT NOT NULL, intent BLOB
@@ -68,11 +76,21 @@ class Stream:
             raise OSError("Media checkpoints require WAL")
         db.execute("PRAGMA synchronous=FULL")
         db.executescript(SCHEMA)
+        # Additive migration of the private v3 checkpoint only. Older readers
+        # ignore these columns, and the scope hash and committed frontier stay intact.
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(domains)")}
+        with db:
+            for column in ("healthy_pages", "pressure_streak"):
+                if column not in columns:
+                    db.execute(f"ALTER TABLE domains ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")
         saved = db.execute("SELECT * FROM stream WHERE id=1").fetchone()
         if self.path.is_symlink() or (saved and saved["scope"] != scope):
             raise OSError("Unexpected output path or media scope")
         if not saved and db.execute("SELECT 1 FROM domains LIMIT 1").fetchone():
             raise OSError("Missing media output identity")
+        if not saved and self.path.exists():
+            raise OSError("Unclaimed indexed_urls.txt found before checkpoint initialization. "
+                          "Preserve or rename that file before restarting this scope.")
         self.file = self.path.open("r+b" if saved else "x+b", buffering=0)
         try:
             if not saved:
@@ -139,7 +157,8 @@ class Stream:
         checksum = tail(self.file, end)
         # Errors here abort this owner. On the next open, SQLite resolves the
         # transaction first, then check() reconciles the file against that row.
-        updates = dict(due=time.time(), failures=0, reason="", **changes)
+        updates = dict(due=time.time(), failures=0, reason="", pressure_streak=0)
+        updates.update(changes)
         with db:
             sql = "UPDATE domains SET generation=generation+1," + ",".join(k+"=?" for k in updates)
             if db.execute(sql + where, (*updates.values(), *expected)).rowcount != 1:

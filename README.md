@@ -46,15 +46,15 @@ Automatic Research Intelligence indexing is optional and off by default, includi
 
 ## Index media URLs from a domain list
 
-Select **Index media URLs from a domain list** and press **Start**. Select a UTF-8 `.txt` file with one `*.example.com/*` entry per line, choose **Images** or **Videos**, and set your date range. The default is 1996 through the current year. Each entry covers the named domain and its subdomains.
+Select **Index media URLs from a domain list** and press **Start**. Select a UTF-8 `.txt` file with one `*.example.com/*` entry per line, choose **Images** or **Videos**, and set your date range. The default is 1996 through the current year. Each entry covers the named domain and its subdomains. The default minimum CDX request spacing for this operation is 0.75 seconds (CLI: override with `--requests-per-second`). Shared Wayback restrictions can extend the wait. Other operations retain their existing defaults.
 
 Scout reads the whole inclusive range through the public CDX metadata endpoint. The GUI writes candidate originals to `indexed_urls.txt` under `reports/domain-media-index`. The CLI uses the output directory you supply. Resume with the same input bytes, media type, dates and output directory. The private v3 checkpoint keeps earlier v1 and v2 inventories separate. Stop Scout before moving or editing the output. Missing, replaced, modified-tail and short files stop recovery. The tail check cannot detect arbitrary interior edits.
 
-Each line preserves the provider's spelling and escaping. Duplicates within the current key are suppressed up to 256 originals or 32 KiB. Overflow, different keys, overlapping input domains and retraversal can produce duplicate lines. Counts describe lines, not globally distinct files. Overlapping domains remain independent, including exclusions. A completed traversal does not establish that the provider exposed every record. Recent deltas and forward shifts can escape detection. An incomplete result retains unresolved work. No replay bodies are fetched.
+Each line preserves the provider's spelling and escaping. Duplicates within the current key are suppressed up to 256 originals or 32 KiB. Overflow, different keys, overlapping input domains and retraversal can produce duplicate lines. Counts describe lines, not globally distinct files. Overlapping domains remain independent, including exclusions. A completed traversal does not establish that the provider exposed every record. Recent deltas and forward shifts can escape detection. An incomplete result retains unresolved work. No replay bodies are fetched. During discovery, **Write report now** exports the latest committed counters and output offset to a JSON snapshot alongside the inventory. It does not query the ordinary project database.
 
 ## v1.4.0 candidate changes
 
-* The shared host gate retains provider restrictions. Isolated bare 503s use item retries. Sustained failures can trigger a single recovery probe after a fixed pause. Worker caps and start spacing are unchanged.
+* The shared host gate retains provider restrictions. Isolated bare 503s use item retries. Sustained failures can trigger a single recovery probe after a fixed pause. Worker caps are unchanged. The media domain list operation has its own 0.75-second default spacing.
 * Media retry adoption selects the newest eligible error by last observation and then ID. Text admission checks bounded due batches outside the writer lock and revalidates the claim inside it.
 * Domain media discovery writes a growing TXT with transactional checkpoints. The unverified numbered implementation remains isolated. Production uses native JSON continuation keys. This candidate requires validation before release.
 

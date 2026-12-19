@@ -196,7 +196,8 @@ def build_parser() -> argparse.ArgumentParser:
     selection.add_argument("--url-filter", help="Legacy one-page search using a Java URL regex")
     discover.add_argument("--from", dest="from_date")
     discover.add_argument("--to", dest="to_date")
-    discover.add_argument("--requests-per-second", type=float, default=1.0)
+    discover.add_argument("--requests-per-second", type=float, default=None,
+                          help="Override request rate (media default: one request per 0.75s; legacy: 1/s)")
     discover.add_argument("--format", choices=FORMATS, default="text")
 
     status = sub.add_parser("status", help="Read project/queue status without modifying it")
@@ -283,10 +284,11 @@ def _run_command(args: argparse.Namespace) -> int:
 
     try:
         if discovery and args.media:
-            from .cdx.media_discovery import run_media_discovery
+            from .cdx.media_discovery import run_media_discovery, DEFAULT_REQUESTS_PER_SECOND
             paths, counts = run_media_discovery(
                 args.domains, args.output_dir, args.media, args.from_date or "1996", args.to_date,
-                requests_per_second=args.requests_per_second, stop_event=stop_event, callback=progress,
+                requests_per_second=(DEFAULT_REQUESTS_PER_SECOND if args.requests_per_second is None
+                                     else args.requests_per_second), stop_event=stop_event, callback=progress,
             )
             outcome = "complete" if counts["complete_scope"] else "incomplete"
             mode = "discover-urls"
@@ -294,7 +296,8 @@ def _run_command(args: argparse.Namespace) -> int:
             from .cdx.discovery import run_fast_discovery
             paths, counts = run_fast_discovery(
                 args.domains, args.output_dir, args.url_filter, args.from_date or "2001", args.to_date or "2003",
-                requests_per_second=args.requests_per_second, stop_event=stop_event, callback=progress,
+                requests_per_second=(1.0 if args.requests_per_second is None else args.requests_per_second),
+                stop_event=stop_event, callback=progress,
             )
             outcome = "complete"
             mode = "discover-urls"

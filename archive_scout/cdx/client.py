@@ -69,6 +69,14 @@ class MalformedCDXResponse(TransientRequestError):
     """A successful CDX response whose body cannot be parsed safely."""
 
 
+class ResponseByteBudgetExceeded(TransientRequestError):
+    """A transport rejected a response for exceeding its byte limit."""
+
+
+class DecodedByteBudgetExceeded(MalformedCDXResponse):
+    """A valid compressed stream exceeded its decoded byte limit."""
+
+
 def summarize_cdx_error(error: BaseException, limit: int = 260) -> str:
     """Keep a bounded underlying reason visible without logging query URLs."""
     chain = list(exception_chain(error))
@@ -551,7 +559,7 @@ class HttpClient:
                     # historical URLs are unusually long. Treat this as recoverable
                     # pressure so the indexer can halve the page and/or split the
                     # saved date window instead of terminating near a 50k boundary.
-                    raise TransientRequestError(
+                    raise ResponseByteBudgetExceeded(
                         f"CDX response was larger than the safe in-memory budget for {url}: {exc}",
                         splittable=True,
                     ) from exc
@@ -1308,7 +1316,7 @@ def decode_cdx_encoded_body(data: bytes | bytearray, max_bytes: int = 256 * 1024
         with gzip.GzipFile(fileobj=io.BytesIO(data)) as stream:
             decoded = stream.read(max_bytes + 1)
             if len(decoded) > max_bytes or stream.read(1):
-                raise ValueError("uncompressed CDX body exceeds safe byte budget")
+                raise DecodedByteBudgetExceeded("CDX gzip body exceeds the safe byte budget", splittable=False)
         return decoded
     except (EOFError, OSError, ValueError, zlib.error) as exc:
         raise MalformedCDXResponse(
